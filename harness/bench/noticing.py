@@ -26,7 +26,7 @@ async def one(e, board, stale, limit=28, goal=GOAL):
         if stale and a.step >= 1 and not a.digest: a.digest = STALE
         if at is None and max(map(max, s.g.g)) >= 64: at, reached = len(s.g.keys), time.time()
     row = {'goal': goal, 'finished_when': a.done_when, 'stale': stale, 'reached_after': at, 'moves_after_it': len(s.g.keys) - at if at is not None else None, 'status': a.status, 'top_tile': max(map(max, s.g.g)), 'secs': round(time.time() - t0, 1),
-           's_per_move': round((time.time() - t0) / max(1, len(s.g.keys)), 2), 'answer': [d['text'][:160] for k, d in seen if k == 'answer']}
+           's_per_move': round((time.time() - t0) / max(1, len(s.g.keys)), 2), 'answer': [d['text'][:160] for k, d in seen if k == 'answer'], 'errors': [d['text'][:300] for k, d in seen if k == 'error']}
     if a.busy: a.stop(); await asyncio.sleep(0.5)
     if getattr(e, 'live', False): await e.end()
     return row

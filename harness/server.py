@@ -92,7 +92,7 @@ class Server:
         self.url = address(url) if url else None
         self.key = key if url else secrets.token_hex(16)             # web pages can reach local ports, so our own server asks for a key
         self.proc = self.job = None
-        self.ready, self.starting = False, asyncio.Lock()
+        self.ready, self.starting, self.info = False, asyncio.Lock(), {}   # info: what /health says
         self.log = DATA / ('engine.log' if mode == 'turn' else 'live-engine.log')
 
     @property
@@ -124,6 +124,7 @@ class Server:
                     seen = True
                     if r.status_code == 200:
                         self._same_kind(r)
+                        self.info = self._json(r)
                         self.ready = True
                         return
                     if r.status_code != 503:                         # 503: still loading
@@ -134,6 +135,13 @@ class Server:
                 status(('waiting for the model server' if self.remote else 'loading the model') + f' {time.time() - t0:.0f}s')
                 await asyncio.sleep(0.5)
         raise EngineError(f'the model did not load in {self.LOAD // 60} minutes')
+
+    @staticmethod
+    def _json(r):
+        try:
+            return dict(r.json())
+        except (ValueError, TypeError):
+            return {}
 
     def _same_kind(self, r):
         live = r.headers.get('X-Engine') == 'comni'

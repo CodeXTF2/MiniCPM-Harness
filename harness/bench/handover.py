@@ -1,4 +1,4 @@
-"""python -m harness.bench.handover   The real agent loop in live mode on a drawn game: many session handovers, an order in the middle, an exact end."""
+"""python -m harness.bench.handover   The real agent loop in live mode on a drawn game: several summaries and session handovers, an order in the middle, an exact end."""
 import asyncio, base64, io, json, shutil, time
 from PIL import Image
 from .. import duplex
@@ -23,9 +23,8 @@ class Screen:
 
 
 async def main():
-    duplex.ROLL_AT = 0.22                                            # far earlier than in real use, to get several handovers in a minute
     root = DATA / 'bench/handover'
-    s, e, seen = Screen(), duplex.LiveEngine(), []
+    s, e, seen = Screen(), duplex.LiveEngine(args=['--context', '24576']), []            # summarises above 8192 tokens, to get several in a minute
     a = Agent(e, lambda k, **d: seen.append((k, d)), browser=s, desktop=s, root=root)
     await e.ensure(); t0, at, peak = time.time(), None, 0
     a.say('The 2048 game is already open. Make exactly 40 moves that change the board, then stop.')
@@ -33,8 +32,9 @@ async def main():
         await asyncio.sleep(0.05); peak = max(peak, e.used)
         if at is None and s.g.moves >= 20: at = len(s.g.keys); told = time.time(); a.say('From now on only use left and down, unless neither of them moves anything.')
     k = s.g.keys[at:] if at else []
-    print(json.dumps({'status': a.status, 'moves': s.g.moves, 'wasted': s.g.wasted, 'score': s.g.score, 'secs': round(time.time() - t0, 1), 'sessions': e.opened, 'peak_tokens': peak, 'beats': e.beats,
+    print(json.dumps({'status': a.status, 'moves': s.g.moves, 'wasted': s.g.wasted, 'score': s.g.score, 'secs': round(time.time() - t0, 1), 'summaries': sum(d.get('text') == 'summarising earlier steps' for x, d in seen if x == 'status'), 'sessions': e.opened, 'peak_tokens': peak, 'beats': e.beats,
                       'after_order': ' '.join(k), 'errors': [d for x, d in seen if x == 'error']}))
+    print('last summary:', a.digest)
     print('answer:', [d for x, d in seen if x == 'answer'])
     if a.busy: a.stop(); await asyncio.sleep(1)
     await a.close()

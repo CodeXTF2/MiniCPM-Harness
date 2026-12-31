@@ -12,7 +12,7 @@ pytestmark = pytest.mark.asyncio
 
 class Engine:
     """Plays a list of tool calls. A function in the list gets the messages and returns the call."""
-    proc = None
+    proc, thinking = None, True
     def __init__(self, calls, plan=None):
         self.calls, self.plan, self.used, self.seen, self.prompts = list(calls), plan, 1000, [], []
     async def ensure(self, status): pass
@@ -167,11 +167,29 @@ async def test_long_history_is_summarised_and_notes_stay(tmp_path):
     a, log = make(tmp_path, [('note', {'text': 'code 4711'})] + [('click', {'id': i}) for i in range(40)] + [('done', {'result': 'ok'})])
     async def grow():
         while a.busy:
-            a.engine.used = A.COMPACT_AT * A.CONTEXT + 1 if len(a.history) > 25 else 1000
+            a.engine.used = A.compaction.threshold(A.CONTEXT) + 1 if len(a.history) > 25 else 1000
             await asyncio.sleep(0)
     a.say('do it')
     await asyncio.gather(a.task, grow())
     assert a.digest == 'SUMMARY' and len(a.history) < 40 and 'code 4711' in str(a.engine.seen[-1]) and 'SUMMARY' in str(a.engine.seen[-1])
+
+
+async def test_too_long_for_the_server_is_summarised_and_asked_again(tmp_path):
+    def full(m): raise A.Overflow('exceed_context_size_error')
+    a, log = make(tmp_path, [('click', {'id': i}) for i in range(5)] + [full, ('click', {'id': 7}), ('done', {'result': 'ok'})])
+    a.engine.used = 10**6
+    a.compact_if_full = lambda: asyncio.sleep(0)
+    await go(a, 'do it')
+    assert a.status == 'done' and a.browser.done == [0, 1, 2, 3, 4, 7] and a.digest == 'SUMMARY'
+
+
+async def test_a_failed_summary_loses_nothing(tmp_path):
+    a, log = make(tmp_path, [('click', {'id': i}) for i in range(4)] + [('done', {'result': 'ok'})])
+    chat = a.engine.chat
+    async def broken(messages, tools=None, **kw): return await chat(messages, tools, **kw) if tools else {'think': '', 'text': '', 'calls': []}
+    a.engine.chat, a.engine.used = broken, 10**6
+    await go(a, 'do it')
+    assert a.status == 'done' and len(a.history) == 4 and a.digest == '' and any('could not summarise' in str(d) for k, d in log)
 
 
 async def test_saved_and_resumed(tmp_path):
@@ -351,3 +369,13 @@ async def test_mistakes_in_the_file_are_reported(tmp_path, text, words):
     (tmp_path / 'p.md').write_text(text)
     with pytest.raises(ValueError, match=words): Rules(tmp_path / 'p.md')
     with pytest.raises(ValueError, match='cannot read'): Rules(tmp_path / 'none.md')
+
+
+async def test_live_session_starts_afresh_after_a_summary(tmp_path):
+    def full(): a.engine.used = 30000; return 'click', {'id': 4}
+    def later(): a.engine.used = 1000; return 'click', {'id': 5}
+    a, log = live(tmp_path, [('click', {'id': i}) for i in range(4)] + [full, later, ('done', {'result': 'ok'})])
+    await go(a, 'do it')
+    last = a.engine.acts[-1]['opening']
+    assert a.status == 'done' and a.digest == 'SUMMARY' and a.engine.ended >= 1
+    assert 'SUMMARY' in last and 'id=5' in last and 'id=0' not in last

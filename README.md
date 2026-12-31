@@ -82,6 +82,12 @@ The code enforces both lists, and the model is told about the `never` rules. Rul
 
 Web pages can try to trick the agent. Without `command windows`, `other folders` and `programs` a page that succeeds can run commands on your PC. Passwords you give the agent are stored in its session files and sent to the model server.
 
+## Context
+
+Both modes run with 131,072 tokens. When fewer than 15% are left, the agent summarizes the older steps and keeps the recent ones, the plan, your request and its notes word for word. The compaction is ported from [oh-my-pi](https://github.com/can1357/oh-my-pi).
+
+To use less graphics memory, start the server yourself with a smaller `--context`. The agent adapts to it.
+
 ## Limitations
 
 - Some apps ignore background input and need the real mouse.
@@ -100,4 +106,4 @@ Web pages can try to trick the agent. Without `command windows`, `other folders`
 
 ## License
 
-[Apache 2.0](LICENSE). `helper/CuaHelper.cs` is ported from CPM-o Desktop, see [helper/NOTICE](helper/NOTICE).
+[Apache 2.0](LICENSE). `helper/CuaHelper.cs` is ported from CPM-o Desktop, see [helper/NOTICE](helper/NOTICE). `harness/compaction.py` and the prompts in `harness/omp` are from oh-my-pi, see [its license](harness/omp/LICENSE) (MIT).

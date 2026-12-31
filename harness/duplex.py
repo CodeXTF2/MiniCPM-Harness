@@ -2,6 +2,7 @@
 import asyncio, base64, io, json, time
 import websockets
 from PIL import Image
+from . import compaction
 from .server import EngineError, Server
 
 SILENCE = base64.b64encode(bytes(64000)).decode()                    # one second, 16 kHz float
@@ -10,10 +11,23 @@ SILENCE = base64.b64encode(bytes(64000)).decode()                    # one secon
 class Live:
     """One live session with a Server. beat() sends a screen and yields what the model did in that beat."""
     PATIENCE = 60                                                    # seconds without a word from the server
+    FREE = 15                                                        # seconds until an ended session is surely gone
 
     def __init__(self, server): self.e, self.n, self.used = server, 0, 0
 
     async def open(self, system, tools, budget=45, greedy=False):
+        """The server has room for one session and needs a moment to free the last one, so this waits for it."""
+        end = time.time() + self.FREE
+        while True:
+            try:
+                return await self._open(system, tools, budget, greedy)
+            except EngineError as e:
+                await self.ws.close()
+                if 'session_limit_reached' not in str(e) or time.time() > end:
+                    raise
+            await asyncio.sleep(0.25)
+
+    async def _open(self, system, tools, budget, greedy):
         self.ws = await websockets.connect('ws' + self.e.url.removeprefix('http') + '/backend', max_size=2**26, proxy=None, additional_headers=self.e.headers)
         await self.send({'type': 'session.init', 'payload': {
             'protocol_version': '5', 'input_mode': 'omni', 'mode': 'full_duplex', 'fc_duplex': True, 'generate_audio': False, 'use_tts': False,
@@ -67,7 +81,7 @@ def _blank():
 BLANK = _blank()
 
 
-ROLL_AT = 0.6                                                        # share of the context after which a fresh session takes over
+CONTEXT = 32768                                                      # tokens, when the server does not say how many it has
 RULES = """
 
 This is a live session. Every beat shows the current screen, and in every beat you do the one next action. You see what it did before the next beat.
@@ -81,7 +95,7 @@ class LiveEngine:
     live = True
     thinking = True                                                  # False: it acts at once in every beat (--no-think, /think off)
     def __init__(self, url=None, key=None, args=(), env=None):
-        self.server, self.context = Server('live', url, key, args, env), 32768
+        self.server, self.context = Server('live', url, key, args, env), CONTEXT
         self.session = self.call = self.shown = self.setup = None
         self.last, self.beats, self.opened = {}, 0, 0
 
@@ -91,6 +105,7 @@ class LiveEngine:
     async def ensure(self, status=lambda s: None):
         if not self.server.alive:
             await self.server.ensure(status)
+            self.context = self.server.info.get('n_ctx') or CONTEXT
             await self._warm(status)
 
     async def _warm(self, status):
@@ -123,7 +138,7 @@ class LiveEngine:
     async def act(self, opening, tools, screen, picture, result=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
         """The next action. opening() gives the system text for a new session: the task and everything known so far."""
         setup = (tools, self.thinking)                               # a session keeps what it was opened with
-        if self.session and (self.used > self.context * ROLL_AT or setup != self.setup):
+        if self.session and (self.used > compaction.threshold(self.context) or setup != self.setup):
             await self.end()
         if not self.session:
             s = Live(self.server)
@@ -169,7 +184,7 @@ class LiveEngine:
         finally:
             await asyncio.sleep(0.2)
 
-    async def chat(self, messages, **kw):
+    async def chat(self, messages, max_tokens=900, **kw):
         """Plain text, used for summaries."""
-        r = await self.ask_json('\n\n'.join(m['content'] for m in messages), {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}, think=900)
+        r = await self.ask_json('\n\n'.join(m['content'] for m in messages), {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}, think=max_tokens)
         return {'think': '', 'text': (r or {}).get('text', ''), 'calls': []}

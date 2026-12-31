@@ -1,9 +1,10 @@
 """Turn mode: one request, one answer, over the chat API of the model server."""
 import json, re, secrets
 import httpx
+from .compaction import Overflow
 from .server import Server, EngineError
 
-CONTEXT = 65536                                                      # tokens, when the server does not say how many it has
+CONTEXT = 131072                                                     # tokens, when the server does not say how many it has
 
 
 class Engine:
@@ -45,13 +46,13 @@ class Engine:
         out = {'think': '', 'text': '', 'calls': [], 'finish': None}
         async with self.http.stream('POST', self.server.url + '/v1/chat/completions', json=body, headers=self.server.headers) as r:
             if r.status_code != 200:
-                raise EngineError((await r.aread()).decode('utf-8', 'replace')[:500])
+                raise failure((await r.aread()).decode('utf-8', 'replace'))
             async for line in r.aiter_lines():
                 if not line.startswith('data:') or line.strip() == 'data: [DONE]':
                     continue
                 d = json.loads(line[5:])
                 if 'error' in d:
-                    raise EngineError(str(d['error'])[:500])
+                    raise failure(str(d['error']))
                 if d.get('timings'):
                     self.last = d['timings']
                 for c in d.get('choices') or []:
@@ -93,6 +94,10 @@ class Engine:
         """Tokens in the context after the last turn."""
         t = self.last
         return t.get('prompt_n', 0) + t.get('cache_n', 0) + t.get('predicted_n', 0)
+
+
+def failure(text):
+    return Overflow(text[:500]) if re.search(r'exceed_context_size|context size has been exceeded|exceeds the available context', text, re.I) else EngineError(text[:500])
 
 
 def image_part(b64):

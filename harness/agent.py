@@ -5,15 +5,16 @@ History holds short action results. The current screen is sent fresh each turn a
 """
 import asyncio, json, re, time
 from pathlib import Path
+import httpx
 from websockets.exceptions import WebSocketException
+from . import compaction
 from .browser import Browser, ToolError, picture_change
 from .desktop import Desktop
+from .compaction import Overflow
 from .engine import CONTEXT, image_part
 from .rules import Rules
 from .server import DATA, EngineError
 
-COMPACT_AT = 0.55                                                    # share of the context after which old work is summarised
-KEEP_STEPS = 14
 STOP = re.compile(r"^(please |ok |okay )?(stop|halt|cancel|abort|enough|that'?s enough|stop (it|that|now|playing|please|everything))[.! ]*$", re.I)
 GO_ON = re.compile(r"^(please |ok |okay )?(continue|go on|resume|carry on|keep going)[.! ]*$", re.I)
 
@@ -70,7 +71,8 @@ MESSAGE_FIELD = re.compile(r'\b(message|reply|comment|write a post|what.s happen
 PLAN = {'type': 'object', 'properties': {
     'kind': {'type': 'string', 'enum': ['chat', 'task']}, 'reply': S, 'done_when': S,
     'steps': {'type': 'array', 'items': S, 'maxItems': 12}}, 'required': ['kind', 'reply', 'done_when', 'steps']}
-OLDER = 'Summary of earlier work. It is older than the screen: where they differ, the screen is right, and what it says is needed may be done by now'
+OLDER = 'Summary of earlier work. It is older than the screen: where they differ, the screen is right, and what it says is needed may be done by now.'
+FOCUS = 'An agent controls a computer here: exact facts found (names, numbers, addresses), what is finished and what did not work. Leave out how the screen looks, it will have changed. Do not conclude that something never happened.'
 RETHINK = {'type': 'object', 'properties': {'problem': S, 'new_approach': S, 'steps': {'type': 'array', 'items': S, 'minItems': 1, 'maxItems': 10}}, 'required': ['problem', 'new_approach', 'steps']}
 
 
@@ -247,9 +249,9 @@ class Agent:
         if self.notes:
             parts.append('NOTES\n' + '\n'.join('- ' + n for n in self.notes))
         if self.digest:
-            parts.append(OLDER + ':\n' + self.digest)
+            parts.append(OLDER + '\n\n' + compaction.render(self.digest))
         if self.history:
-            parts.append('Your last actions, oldest first. This work is done, go on from here:\n' + self.actions(20))
+            parts.append('Your last actions, oldest first. This work is done, go on from here:\n' + compaction.serialize(self.history))
         self.told = (len(self.history), self.plan_text(), list(self.notes))
         return '\n\n'.join(parts)
 
@@ -310,7 +312,7 @@ Give:
         past = ''.join(f'Earlier in this chat the user asked: {short(q, 300)}\nResult: {short(a, 900)}\n\n' for q, a in self.past[-3:])
         m = [{'role': 'system', 'content': self.rules.prompt}, {'role': 'user', 'content': past + f'TASK: {self.goal}\nFinished when: {self.done_when}'}]
         if self.digest:
-            m.append({'role': 'user', 'content': OLDER + ':\n' + self.digest})
+            m.append({'role': 'user', 'content': OLDER + '\n\n' + compaction.render(self.digest)})
         for i, h in enumerate(self.history):
             if 'user' in h:
                 m.append({'role': 'user', 'content': f'Message from the user: {h["user"]}'})
@@ -370,6 +372,10 @@ Give:
                 r = await self.live_turn(screen) if self.live else await self.model(self.messages(screen, picture), tools=TOOLS, think=500 if not self.stale else 900, temperature=min(0.9, 0.4 + 0.1 * self.stale))
             except Interrupted:
                 continue
+            except Overflow:                                         # did not fit after all: summarise and ask again
+                if not await self.compact():
+                    raise EngineError('this step does not fit into the context of the model') from None
+                continue
             self.last_url, self.private, self.show_picture, self.hints = screen['url'], screen.get('private', False), False, []
             self.step += 1
             self.since_step += 1
@@ -398,8 +404,7 @@ Give:
             before = after
             if self.stale >= 6:
                 await self.rethink(after)
-            if (len(self.history) > 80 if self.live else self.engine.used > COMPACT_AT * getattr(self.engine, 'context', CONTEXT)) or sum(len(h.get('result', '')) for h in self.history) > 90000:
-                await self.compact()
+            await self.compact_if_full()
 
     def hear(self, text):
         self.extra.append(text)
@@ -519,20 +524,38 @@ Say what the problem is, a clearly different approach (another control, another 
         self.emit('answer', text=result)
 
     async def compact(self):
-        """Replaces old history with a summary. Plan and notes are kept outside of it and lose nothing."""
-        old, keep = self.history[:-KEEP_STEPS], self.history[-KEEP_STEPS:]
-        if len(old) < 5:
-            for h in self.history[:-3]:                              # a few very long texts
-                if 'result' in h:
-                    h['result'] = short(h['result'], 1500)
-            return
+        """Replaces old history with a summary (compaction.py). Plan and notes are kept outside of it and lose nothing."""
+        window = getattr(self.engine, 'context', CONTEXT)
+        parts = compaction.prepare(self.history, self.engine.used, window)
+        if not parts:
+            return False
         self.emit('status', text='summarising earlier steps')
-        text = '\n'.join(f'user: {h["user"]}' if 'user' in h else f'{h["name"]} {short(json.dumps(h["args"], ensure_ascii=False), 200)} -> {short(h["result"], 1500)}' for h in old)
-        r = await self.engine.chat([{'role': 'user', 'content': f'Request: {self.request()}\n\nEarlier summary (correct it where the actions show otherwise): {self.digest or "none"}\n\nActions since then:\n{text[:70000]}\n\nWrite a summary of at most 300 words for the agent that continues this work: what is finished, exact facts found (names, numbers, addresses), and what did not work. Leave out how the screen looks and what should come next: both will have changed when this is read. Do not conclude that something never happened. Facts only.'}], think=0, max_tokens=900, temperature=0.2)
-        self.digest = r['text'].strip() or self.digest
-        self.history = keep
-        self.log(kind='compact', digest=self.digest)
+        async def complete(system, prompt, limit):
+            think = 1000 if self.engine.thinking else 0
+            await self.engine.ensure(lambda s: self.emit('status', text=s))
+            r = await self.engine.chat([{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}], think=think, max_tokens=limit + think, temperature=0.2)
+            if r.get('finish') == 'length':
+                raise ValueError('the summary was cut off')
+            return r['text']
+        before, used = len(self.history), self.engine.used
+        context = [f'The task, kept word for word beside the summary: {self.request()}', 'Notes, kept beside the summary: ' + ('; '.join(self.notes) or 'none')]
+        self.digest = await compaction.compact(complete, parts, window, self.digest, FOCUS, context)
+        self.history = parts[2]
+        if self.live:                                                # the next action opens a fresh session with the summary
+            await self.engine.end()
+        self.log(kind='compact', digest=self.digest, used=used, entries=before, kept=len(self.history))
         self.save()
+        return True
+
+    async def compact_if_full(self):
+        used, window = max(self.engine.used, sum(map(compaction.tokens, self.history))), getattr(self.engine, 'context', CONTEXT)
+        if not compaction.should_compact(used, window):
+            return
+        try:
+            await self.compact()
+        except (EngineError, ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError, WebSocketException) as e:    # there is still room for the next answer; tried again after the next step
+            self.log(kind='compact', error=repr(e))
+            self.emit('status', text='could not summarise the earlier steps, trying again after the next one')
 
     # Each do_* returns a short result for the history, or raises ToolError.
     async def do_search_web(self, a):

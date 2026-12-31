@@ -2,7 +2,7 @@
 import asyncio, http.server, json, threading, time
 import pytest, websockets
 from harness import server as S
-from harness.duplex import LiveEngine
+from harness.duplex import Live, LiveEngine
 from harness.engine import Engine
 from harness.options import engine as make, parser
 
@@ -122,3 +122,17 @@ async def test_options(monkeypatch):
     with pytest.raises(SystemExit): of('--api', 'ftp://x')
     monkeypatch.setenv('HARNESS_API', 'http://env:2'); monkeypatch.setenv('HARNESS_API_KEY', 'z')
     e = of(); assert (e.server.url, e.server.key) == ('http://env:2', 'z')
+
+
+async def test_waits_until_the_last_session_is_freed():
+    tries = []
+    async def backend(ws):
+        await ws.recv(); tries.append(1)
+        await ws.send('{"type": "session.created"}' if len(tries) == 3 else '{"type": "session.closed", "reason": "session_limit_reached"}')
+        await ws.wait_closed()
+    async with websockets.serve(backend, '127.0.0.1', 0) as srv:
+        s = Live(S.Server('live', f'http://127.0.0.1:{srv.sockets[0].getsockname()[1]}'))
+        await s.open('x', []); await s.close()
+        assert len(tries) == 3
+        s.FREE = 0; tries[:] = [1] * 5
+        with pytest.raises(S.EngineError, match='session_limit'): await s.open('x', [])
