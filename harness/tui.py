@@ -19,6 +19,7 @@ from textual.widget import Widget
 from textual.widgets import Markdown, Static, TextArea
 from .agent import STOP, short
 from .engine import CONTEXT
+from .options import burst, delay
 
 TITLE = 'MiniCPM Agent'                                              # the desktop helper finds our own window by this title
 MAX_ITEMS = 500
@@ -34,6 +35,8 @@ HELP = """Type what you want done, in your own words. You can also type while th
 /files      show the files the agent has made
 /show       bring the window the agent works in to the front
 /think      turn thinking on or off; also /think on, /think off
+/delay      live mode: seconds between an action and the next look, such as /delay 0.5; /delay auto
+/burst      live mode: up to so many actions from one look, and the seconds between them, such as /burst 3 0.2
 /quit       close (or press Ctrl+C twice)
 
 Ctrl+T      show or hide the full thoughts
@@ -77,7 +80,7 @@ LABELS = {
     'switch_tab': lambda a, q: ('Close' if a.get('close') else 'Switch to') + f' tab {a["number"]}',
     'answer_dialog': lambda a, q: ('Accept' if a['accept'] else 'Dismiss') + ' the message box' + (f' with {q(a["text"])}' if a.get('text') else ''),
     'read_page': lambda a, q: (f'Look for {q(a["find"])} on the page' if a.get('find') else 'Read the page') + (f', part {a["part"]}' if a.get('part') not in (None, 1) else ''),
-    'wait': lambda a, q: f'Wait {a["seconds"]} s',
+    'wait': lambda a, q: f'Wait {a["seconds"]} s' if a.get('seconds') else 'Wait for the page',
     'open_app': lambda a, q: f'Open the app {a["name"]}',
     'list_windows': lambda a, q: 'List the open windows',
     'use_real_mouse': lambda a, q: 'Ask to use your mouse and keyboard',
@@ -492,7 +495,7 @@ class Tui(App):
         if text.startswith('/'):
             name, _, rest = text[1:].partition(' ')
             command = {'help': self.cmd_help, 'stop': self.cmd_stop, 'new': self.cmd_new, 'resume': self.cmd_resume, 'files': self.cmd_files,
-                       'show': lambda _: self.start_job(self.show_window()), 'think': self.cmd_think, 'quit': self.cmd_quit}.get(name.lower())
+                       'show': lambda _: self.start_job(self.show_window()), 'think': self.cmd_think, 'delay': self.cmd_delay, 'burst': self.cmd_burst, 'quit': self.cmd_quit}.get(name.lower())
             self.add(Line(text, '> ', FG, classes='user'))
             return command(rest.strip()) if command else self.say_line(f'There is no command /{name}. /help shows all commands.', YELLOW)
         if not text:
@@ -588,6 +591,29 @@ class Tui(App):
             self.say_line('The window is in front now. The agent keeps working in it; put it anywhere you like.')
         except Exception as e:                                       # nothing open yet, or just closed
             self.say_line(f'There is no window to show: {e}', YELLOW)
+
+    def cmd_delay(self, text):
+        engine = self.agent.engine
+        if not getattr(engine, 'live', False):
+            return self.say_line('The delay is only for live mode, not for --turn.', YELLOW)
+        if text:
+            try:
+                engine.delay = delay(text)
+            except ValueError as e:
+                return self.say_line(str(e), YELLOW)
+        self.say_line('Delay: auto. It looks again as soon as the page reacts, after 0.2 s at the latest.' if engine.delay is None else f'Delay: {engine.delay:g} s after every action.')
+
+    def cmd_burst(self, text):
+        engine = self.agent.engine
+        if not getattr(engine, 'live', False):
+            return self.say_line('Bursts are only for live mode, not for --turn.', YELLOW)
+        if text:
+            most, _, gap = text.partition(' ')
+            try:
+                engine.burst, engine.burst_delay = burst(most, gap or str(engine.burst_delay))
+            except ValueError as e:
+                return self.say_line(str(e), YELLOW)
+        self.say_line('Bursts are off: one action from each look.' if engine.burst == 1 else f'Bursts: up to {engine.burst} actions from each look, {engine.burst_delay:g} s apart.')
 
     def cmd_think(self, which):
         engine, which = self.agent.engine, which.lower()

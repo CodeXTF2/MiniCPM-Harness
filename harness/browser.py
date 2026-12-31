@@ -167,7 +167,10 @@ class Browser:
 
     asked = 0                                                        # when the user last asked for a window from the taskbar
     never = frozenset(NEVER)                                         # what stays blocked here, from prompt.md
-    quick, rhythm = False, None                                      # live mode: shorter waits after an action
+    quick = False                                                    # live mode: hardly any wait after an action. The model sees when the page is not ready, and waits by itself
+    hurry = None                                                     # seconds until the next action of a burst, which follows without a look
+    delay = staticmethod(lambda: None)                               # live mode: a fixed wait after an action instead, in seconds
+    GLANCE, PARSE, BETWEEN = 0.2, 0.8, 0.15                          # seconds, live mode: the longest wait after an action, for a new page to be read in, and between two keys
 
     def __init__(self, profile=None, downloads=None):
         self.profile = Path(profile or DATA / 'chrome-profile')
@@ -496,12 +499,13 @@ class Browser:
                 await self.send('Page.startScreencast', s, timeout=3, format='jpeg', quality=1, maxWidth=16, maxHeight=16, everyNthFrame=1_000_000)
         self.awake = s
 
-    async def js(self, expr, timeout=10, tries=3):
+    async def js(self, expr, timeout=10, tries=3, later=False):
+        """later: the page answers when it is ready to, with a promise."""
         code = f'(()=>{{if(!window.__agent){{{JS}}}return ({expr})}})()'
         while True:
             tries -= 1
             try:
-                r = await self.page('Runtime.evaluate', expression=code, returnByValue=True, timeout=timeout)
+                r = await self.page('Runtime.evaluate', expression=code, returnByValue=True, awaitPromise=later, timeout=timeout)
                 break
             except ToolError as e:
                 if tries < 1 or not re.search(SWAPPED, str(e)):    # another page came in at this moment
@@ -529,10 +533,17 @@ class Browser:
                 await self.settle()
 
     async def settle(self, limit=5.0):
-        """Waits until the page stops changing, or the limit."""
+        """Waits until the page stops changing, or the limit. In live mode only until it has reacted."""
+        if self.hurry is not None:
+            return await asyncio.sleep(self.hurry)
+        if self.quick:
+            fixed, parse = self.delay(), self.PARSE if limit > 5 else 0
+            if fixed is None or parse:
+                await self.glance(self.GLANCE if fixed is None else 0, parse)
+            return await asyncio.sleep(fixed or 0)
         last, still, t0 = None, 0, time.time()
         while (left := limit - (time.time() - t0)) > 0.02 and not self.dialog:
-            await asyncio.sleep(min(0.08 if self.quick else 0.12, left))
+            await asyncio.sleep(min(0.12, left))
             session, now = self.sessions.get(self.current), time.time()
             if not session or self.current in self.crashed or self.reader.done():
                 return
@@ -546,10 +557,35 @@ class Browser:
             fetching = any(s == session and now - t < 2.5 for s, t in self.net.values())     # older ones are long polls
             still = still + 1 if p == last and ' loading ' not in p and not self.loading() and not fetching else 0
             last = p
-            if still >= (2 if self.quick else 3) and (' complete ' in p or now - t0 > 2.5):
+            if still >= 3 and (' complete ' in p or now - t0 > 2.5):
                 return
             if now - t0 > max(3, limit * 0.6) and ' complete ' in p and not self.loading() and not fetching:     # a page that never stands still
                 return
+
+    async def glance(self, limit, parse=0):
+        """Until the page has changed because of the last input and has drawn that. What moves on its own does not count.
+        parse: how long a new page may take to be read in."""
+        t0 = time.time()
+        with contextlib.suppress(DialogOpen, TabGone):
+            try:
+                await self.js(f'__agent.reacted({int(limit * 1000)},{int(parse * 1000)})', timeout=limit + parse + 1, tries=1, later=True)
+            except ToolError:                                        # another page is coming in
+                await asyncio.sleep(max(0, limit - (time.time() - t0)))
+
+    def busy(self):
+        """Is data on its way that the page has just asked for? Older requests are long polls."""
+        s = self.sessions.get(self.current)
+        return any(x == s and time.time() - t < 2.5 for x, t in self.net.values())
+
+    async def seen(self):
+        """Is this still the page of the last look? If not, or if a message box is open, nothing decided on that look may be done."""
+        return not self.dialog and not self.loading() and await self.js('__agent.looked()')
+
+    async def pause(self, n):
+        """A turn without an action, the nth in a row. Ends as soon as something is different from the last look."""
+        await self._arrive()
+        await self.js('__agent.sinceLook()', tries=2)
+        await self.glance(min(8, 2 ** (n - 1)))
 
     # ── looking ──
     async def shot(self, width=1120, quality=70, cursor=False):
@@ -575,6 +611,7 @@ class Browser:
         await self._arrive()
         try:
             p = await self.js('__agent.look()')
+            loading = self.quick and (p['loading'] or self.busy())
         except DialogOpen:
             d = self.dialog or {'type': 'dialog', 'message': '', 'default': ''}
             text = 'The page asks whether you really want to leave it; changes may be lost. accept = leave.' if d['type'] == 'beforeunload' else f'Message: "{d["message"][:1500]}"' + (f'\nSuggested answer: "{d["default"]}"' if d['default'] else '')
@@ -592,6 +629,8 @@ class Browser:
             tabs = '\nTabs: ' + ' · '.join(f'{i}{"*" if t["targetId"] == self.current else ""} "{t["title"][:40]}"{" incognito" if t.get("browserContextId") in self.private else ""}' for i, t in enumerate(self.tabs, 1)) + ' (* = shown)'
         pos = ' · '.join(x for x in (f'{p["above"]} screens above' if p['above'] else '', f'{p["below"]} screens below, scroll to see them' if p['below'] else 'end of page') if x)
         blank = p['url'] == 'about:blank'
+        if loading and not blank:
+            tabs += '\nStill loading. If what you need is not there yet, call wait.'
         private = bool(self._context())
         return {'private': private, 'head': (f'BROWSER{" (incognito)" if private else ""}: "{p["title"][:150]}" {p["url"][:200]}\n({pos}){tabs}' if not blank else f'BROWSER{" (incognito)" if private else ""}: empty tab. Use search_web or open_url.{tabs}'), 'text': p['text'], 'url': p['url'], 'captcha': p['captcha'],
                 'visual': p['pictures'] >= 2 or p['controls'] < 4, 'b64': None if blank else b64, 'thumb': picture(base64.b64decode(b64)) if b64 else None}
@@ -645,7 +684,7 @@ class Browser:
     async def find(self, id):
         p = await self.js(f'__agent.locate({int(id)})')              # {'x','y','label','kind','type','editable'}
         if p.get('error'):
-            raise ToolError({'gone': f'[{id}] is no longer on the page. Use a number from the current screen', 'disabled': f'[{id}] is disabled right now',
+            raise ToolError({'new page': 'another page has come in. Look at the current screen', 'gone': f'[{id}] is no longer on the page. Use a number from the current screen', 'changed': f'[{id}] has just become {p.get("label", "")}. Look at the current screen', 'disabled': f'[{id}] is disabled right now',
                              'hidden': f'[{id}] is not visible'}.get(p['error'], f'[{id}] {p.get("label", "")} is covered by "{p.get("by")}". Close or accept that first'))
         return p
 
@@ -671,6 +710,10 @@ class Browser:
             if not self.dialog and not self.loading() and (bad := await self.js('__agent.takeInvalid()', tries=1)):
                 self.events.append('the form was not sent. ' + '; '.join(bad))
 
+    async def _same_page(self):
+        if not self.dialog and not await self.js('__agent.looked()'):
+            raise ToolError('another page has come in. Look at the current screen')
+
     async def click(self, id, double=False, right=False):
         p = await self.find(id)
         if p['type'] == 'file':
@@ -689,6 +732,7 @@ class Browser:
         return f'clicked {re.sub(r" [(](not )?checked[)]", "", p["label"])}' + (f', now{now}' if now else '')
 
     async def click_at(self, x, y, double=False):
+        await self._same_page()
         v = (await self.page('Page.getLayoutMetrics'))['cssVisualViewport']
         with self.reacting():
             await self.mouse(min(max(x, 0), 999) / 1000 * v['clientWidth'], min(max(y, 0), 999) / 1000 * v['clientHeight'], 2 if double else 1)
@@ -697,6 +741,7 @@ class Browser:
         return f'clicked the point {x},{y}'
 
     async def drag(self, points):
+        await self._same_page()
         v = (await self.page('Page.getLayoutMetrics'))['cssVisualViewport']
         at = [(min(max(x, 0), 999) / 1000 * v['clientWidth'], min(max(y, 0), 999) / 1000 * v['clientHeight']) for x, y in points]
         with self.reacting():
@@ -738,7 +783,7 @@ class Browser:
             await asyncio.sleep(0.05)
             f = await self.js(f'__agent.ready({int(id)},{json.dumps(append)},{json.dumps("passwords" not in self.never)})')
             if f.get('error') and not p['editable']:                 # a button that opens a field, for example a search
-                await self.settle(2)
+                await (self.glance(1) if self.quick else self.settle(2))
                 f = await self.js(f'__agent.ready({int(id)},{json.dumps(append)},{json.dumps("passwords" not in self.never)})')
             if f.get('error') == 'password':
                 raise secret
@@ -786,38 +831,28 @@ class Browser:
         cells = {(x, y) for l, t, w, h in s['noise'] for x in range(int(l * k) - 1, int((l + w) * k) + 2) for y in range(int(t * k) - 1, int((t + h) * k) + 2)}
         return s, img, cells
 
-    async def _steady(self, noise):
-        """A frame taken once movement has ended. Sliding tiles would otherwise count as an effect of the next key."""
-        a = await self._frame()
-        for _ in range(8):
-            await asyncio.sleep(0.05)
-            b = await self._frame()
-            if not changed_cells(a[1], b[1]) - noise - b[2]:
-                return b
-            a = b
-        return a
-
     async def press(self, keys):
-        """Presses keys one after another and tells which ones changed nothing."""
+        """Presses keys one after another and tells which ones changed nothing. In live mode nobody checks: the next screen shows it."""
         for k in keys:
             parse_key(k)
         dead, done = [], []
         if 'captchas' in self.never and await self.js('__agent.captchaFocused()'):
             raise ToolError('this is a CAPTCHA and you must not solve it. Use another site, or ask_user to solve it in the browser window')
+        if self.quick:
+            with self.reacting():
+                for n, k in enumerate(keys):
+                    await asyncio.sleep(self.BETWEEN if n else 0)
+                    await self.key(k)
+                await self.settle()
+            return 'pressed ' + ', '.join(keys), []
         with self.reacting():
             await self.js('__agent.idle(true)')                      # first see what changes without any key
             noise, before = set(), await self._frame()
-            known = self.rhythm if self.quick else None              # live: what moves on its own here was measured a moment ago
-            if known and known[0] == (self.current, before[0]['url'], before[1].size) and time.time() - known[1] < 20:
-                noise |= known[2] | before[2]
-                before = await self._steady(noise)
-            else:
-                for pause in (0.2, 0.3):
-                    await asyncio.sleep(pause)
-                    now = await self._frame()
-                    noise |= grow(changed_cells(before[1], now[1])) | now[2]
-                    before = now
-                self.rhythm = ((self.current, before[0]['url'], before[1].size), time.time(), set(noise))
+            for pause in (0.2, 0.3):
+                await asyncio.sleep(pause)
+                now = await self._frame()
+                noise |= grow(changed_cells(before[1], now[1])) | now[2]
+                before = now
             await self.js('__agent.idle(false)')
             for k in keys:
                 if done and 'captchas' in self.never and await self.js('__agent.captchaFocused()'):
@@ -826,7 +861,7 @@ class Browser:
                 await self.key(k)
                 await asyncio.sleep(0.05)
                 await self.settle(1.2)
-                now = await (self._steady(noise) if self.quick else self._frame())
+                now = await self._frame()
                 noise |= now[2]
                 cells = changed_cells(before[1], now[1]) - noise
                 if now[0]['size'] != before[0]['size'] and not now[0]['canvas']:    # the user changed the size of the window: pictures cannot be compared, the page itself can

@@ -1,0 +1,2 @@
+<!doctype html><title>Restless</title><button onclick="n.textContent=parseInt(n.textContent)+1+' dives'">Dive</button><button onclick="setTimeout(()=>{m.textContent='late effect'},700)">Later</button><p id=n>0 dives</p><p id=m></p><div id=f></div>
+<script>setInterval(()=>{f.innerHTML='';for(let i=0;i<6;i++){const s=document.createElement('span');s.textContent='o';s.style.cssText=`position:absolute;left:${Math.random()*600}px;top:${100+Math.random()*300}px`;f.append(s)}},50)</script>

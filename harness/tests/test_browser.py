@@ -557,20 +557,63 @@ async def test_never_came_to_the_front(b):
     assert [ms for ms in b.jumps if ms > 400] == []
 
 
-async def test_live_mode_counts_keys_right_while_tiles_slide(b, url):
-    await b.open_url(url + 'slide.html')
+@pytest.fixture
+def quick(b):
     b.quick = True
-    try:
-        counted, truth, t = [], [], time.time()
-        for k in ['right', 'right', 'down', 'right', 'down', 'left', 'left', 'up', 'down', 'up', 'left', 'right']:
-            n = await b.js('effective')
-            _, dead = await b.press([k])
-            counted.append(not dead); truth.append(await b.js('effective') > n)
-        assert counted == truth
-        assert (time.time() - t) / 12 < 1.2
-        print('per key', round((time.time() - t) / 12, 2))
-    finally:
-        b.quick = False
+    yield b
+    b.quick = False
+
+
+async def test_live_mode_every_key_arrives(quick, b, url):
+    await b.open_url(url + 'slide.html')
+    for keys in (['right'], ['down', 'left'], ['up']): assert (await b.press(keys))[1] == []
+    assert await b.js('effective') == 4
+
+
+async def test_live_mode_looks_when_the_page_has_reacted(quick, b, url):
+    await b.open_url(url + 'restless.html')
+    s = await b.look(); took = []
+    for i in range(1, 7):                                            # things move all the time, also here every look shows the effect of the click
+        t = time.time(); await b.click(ident(s, 'button "Dive"')); took.append(time.time() - t)
+        s = await b.look(); assert f'{i} dives' in s['text']
+    assert max(took) < 0.5, took
+    await asyncio.sleep(1.2)                                         # the model's turn: the page sees what moves by itself
+    t = time.time(); await b.click(ident(s, 'button "Later"'))       # shows its effect after 0.7 s: not waited for
+    assert time.time() - t < 0.6 and 'late effect' not in (await b.look())['text']
+    t = time.time(); await b.pause(3)                                # skipping a turn ends with the change, not after its 4 s
+    assert time.time() - t < 1.5 and 'late effect' in (await b.look())['text']
+    await b.js("m.textContent = 'later still'")                      # changed while the model was thinking
+    await asyncio.sleep(0.3); t = time.time(); await b.pause(3)
+    assert time.time() - t < 0.4
+
+
+async def test_live_mode_tells_that_data_is_loading(quick, b, url):
+    await b.open_url(url + 'restless.html')
+    await b.js("void fetch('/slow')")
+    await asyncio.sleep(0.1)
+    assert 'Still loading' in (await b.look())['head']
+
+
+async def test_a_control_that_became_another_is_not_clicked(b, url):
+    await b.open_url(url + 'restless.html')
+    s = await b.look(); i = ident(s, 'button "Dive"')
+    await b.js("document.querySelector('button').textContent = 'Dive 12'"); await b.click(i)      # a counter is still the same button
+    await b.js("document.querySelector('button').textContent = 'Delete all'")
+    with pytest.raises(ToolError, match='has just become'): await b.click(i)
+    assert '1 dives' in (await b.look())['text']
+    await b.click(i)                                                 # now it was seen
+
+
+async def test_numbers_do_not_carry_over_to_a_page_nobody_looked_at(b, url):
+    await b.open_url(url + 'restless.html')
+    i = ident(await b.look(), 'button "Dive"'); assert await b.seen()
+    await b.js(f"void setTimeout(() => location.href = {json.dumps(url + 'restless.html?2')}, 50)")
+    await asyncio.sleep(1)
+    assert not await b.seen()
+    for act in (b.click(i), b.type(i, 'x'), b.click_at(500, 500), b.choose(i, 'x')):
+        with pytest.raises(ToolError, match='another page has come in'): await act
+    s = await b.look(); assert await b.seen() and '0 dives' in s['text']
+    await b.click(ident(s, 'button "Dive"'))
 
 
 # ── the user does what they like with the window ──
@@ -609,10 +652,10 @@ async def restless(b):
     r.on = False; await asyncio.to_thread(t.join); b.jumps[:] = jumps
 
 
-@pytest.mark.parametrize('quick', [False, True])
-async def test_restless_user_keys(b, url, restless, quick):
+@pytest.mark.parametrize('live', [False, True])
+async def test_restless_user_keys(b, url, restless, live):
     await b.open_url(url + 'slide.html')
-    b.quick = quick
+    b.quick = live
     try:
         counted, truth = [], []
         for k in ['right', 'right', 'down', 'left', 'left', 'up', 'up', 'right', 'down', 'down']:
@@ -620,7 +663,7 @@ async def test_restless_user_keys(b, url, restless, quick):
             _, dead = await b.press([k])
             counted.append(not dead); truth.append(await b.js('effective') > n)
         assert truth == [True, False, True, True, False, True, False, True, True, False]     # every key arrived
-        assert counted == truth, f'counted {counted} truth {truth}'
+        assert live or counted == truth, f'counted {counted} truth {truth}'      # live mode does not check
         assert not restless.stolen, restless.stolen
     finally:
         b.quick = False

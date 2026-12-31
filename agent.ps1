@@ -1,6 +1,6 @@
 # Starts the agent in this terminal.
 #   .\agent.ps1                              start, with the engine from ..\llama.cpp-omni
-#   .\agent.ps1 --live                       live mode
+#   .\agent.ps1 --turn                       turn mode instead of live mode
 #   .\agent.ps1 --api http://127.0.0.1:8080  use a model server that is already running
 #   .\agent.ps1 --help                       all options
 $root = $PSScriptRoot

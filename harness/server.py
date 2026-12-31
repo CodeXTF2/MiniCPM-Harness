@@ -146,9 +146,9 @@ class Server:
     def _same_kind(self, r):
         live = r.headers.get('X-Engine') == 'comni'
         if live and self.mode == 'turn':
-            raise EngineError(f'{self.url} is a live server: start the agent with --live')
+            raise EngineError(f'{self.url} is a live server: start the agent without --turn')
         if not live and self.mode == 'live':
-            raise EngineError(f'{self.url} is not a live server: start the agent without --live')
+            raise EngineError(f'{self.url} is not a live server: start the agent with --turn')
 
     def _launch(self):
         script = ENGINE / 'tools/server/agent-serve.py'

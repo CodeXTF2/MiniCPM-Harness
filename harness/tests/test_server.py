@@ -56,9 +56,9 @@ async def test_clear_words_when_it_cannot_be_used(api, monkeypatch):
     api.key = 'secret'
     with pytest.raises(S.EngineError, match='wants a key'): await Engine(api.url).ensure()
     api.extra = {'X_Engine': 'comni'}
-    with pytest.raises(S.EngineError, match='with --live'): await Engine(api.url, 'secret').ensure()
+    with pytest.raises(S.EngineError, match='without --turn'): await Engine(api.url, 'secret').ensure()
     api.extra = {}
-    with pytest.raises(S.EngineError, match='without --live'): await LiveEngine(api.url, 'secret').ensure()
+    with pytest.raises(S.EngineError, match='with --turn'): await LiveEngine(api.url, 'secret').ensure()
     monkeypatch.setattr(S.Server, 'CONNECT', 0.5)
     with pytest.raises(S.EngineError, match='no model server answers'): await Engine(f'http://127.0.0.1:{S.free_port()}').ensure()
     monkeypatch.setattr(S, 'ENGINE', S.ROOT / 'nowhere')
@@ -115,11 +115,15 @@ subprocess.Popen([sys.executable, __file__, 'child', sys.argv[sys.argv.index('--
 
 async def test_options(monkeypatch):
     def of(*argv): p = parser('x', ''); return make(p, p.parse_args(argv))
-    e = of('--api', 'pc:1', '--api-key', 'k', '--live', '--no-think')
+    e = of('--api', 'pc:1', '--api-key', 'k', '--no-think')
     assert isinstance(e, LiveEngine) and e.server.remote and (e.server.url, e.server.key, e.thinking) == ('http://pc:1', 'k', False)
-    e = of()
+    e = of('--turn')
     assert isinstance(e, Engine) and not e.server.remote and e.thinking
     with pytest.raises(SystemExit): of('--api', 'ftp://x')
+    e = of(); assert (e.delay, e.burst, e.burst_delay) == (None, 1, 0.2)
+    e = of('--delay', '0', '--burst', '3', '--burst-delay', '0.5'); assert (e.delay, e.burst, e.burst_delay) == (0, 3, 0.5)
+    for bad in (('--delay', '-1'), ('--delay', 'nan'), ('--burst', '0'), ('--burst', 'x'), ('--burst-delay', 'auto')):
+        with pytest.raises(SystemExit): of(*bad)
     monkeypatch.setenv('HARNESS_API', 'http://env:2'); monkeypatch.setenv('HARNESS_API_KEY', 'z')
     e = of(); assert (e.server.url, e.server.key) == ('http://env:2', 'z')
 

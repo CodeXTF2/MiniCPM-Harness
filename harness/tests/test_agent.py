@@ -34,7 +34,9 @@ class Engine:
 class Screen:
     kind, dialog = 'browser', None
     def __init__(self): self.n, self.moves, self.label, self.done, self.frozen = 0, True, 'button "Next"', [], False
-    quick = False
+    quick, hurry, same = False, None, True
+    async def seen(self): return self.same
+    async def settle(self): pass
     async def start(self): pass
     async def close(self): pass
     async def look(self):
@@ -240,16 +242,16 @@ async def test_blocked_command_windows():
 # ── live mode ──
 class LiveFake(Engine):
     """The live engine: act() instead of chat()."""
-    live, context = True, 32768
+    live, context, burst, burst_delay = True, 32768, 1, 0.2
     def __init__(self, calls, **kw): super().__init__(calls, **kw); self.acts, self.ended, self.fail = [], 0, 0
     async def end(self): self.ended += 1
-    async def act(self, opening, tools, screen, picture, result=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
+    async def act(self, opening, tools, screen, picture, results=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
         await asyncio.sleep(0)
         if self.fail: self.fail -= 1; raise A.EngineError('gone')
-        self.acts.append({'opening': opening(), 'result': result, 'attention': attention, 'think': think, 'goal': goal})
+        self.acts.append({'opening': opening(), 'result': '\n'.join((results or {}).values()), 'results': results, 'attention': attention, 'think': think, 'goal': goal})
         c = self.calls.pop(0) if self.calls else None
         if callable(c): c = c()
-        return {'think': '', 'text': '', 'calls': [{'id': 'x', 'name': c[0], 'args': {'why': 't', **c[1]}}] if c else []}
+        return {'think': '', 'text': '', 'calls': [{'id': f'x{i}', 'name': x[0], 'args': x[1]} for i, x in enumerate(c if isinstance(c, list) else [c])] if c else []}
 
 
 def live(tmp_path, calls, **kw):
@@ -292,7 +294,7 @@ async def test_no_thinking_reaches_the_live_model(monkeypatch):
         async def say(self, text): pass
         async def result(self, call, text): pass
         async def close(self): pass
-        async def beat(self, picture, require):
+        async def beat(self, picture, require, calls=1):
             beats.append(require)
             if require == 2 or len(beats) > 50: yield {'type': 'response.tool_call.done', 'tool_call_id': 'c', 'call': {'name': 'wait', 'arguments': {'complete': True}}}
     monkeypatch.setattr(D, 'Live', Session)
@@ -379,3 +381,73 @@ async def test_live_session_starts_afresh_after_a_summary(tmp_path):
     last = a.engine.acts[-1]['opening']
     assert a.status == 'done' and a.digest == 'SUMMARY' and a.engine.ended >= 1
     assert 'SUMMARY' in last and 'id=5' in last and 'id=0' not in last
+
+
+async def test_live_waits_by_itself_when_the_page_is_not_ready(tmp_path):
+    a, log = live(tmp_path, [('click', {'id': 1}), ('wait', {}), ('wait', {}), ('click', {'id': 2}), ('wait', {}), ('done', {'result': 'ok'})])
+    turns = []
+    async def pause(n): turns.append(n)
+    a.browser.pause = pause
+    await go(a, 'do it')
+    assert a.status == 'done' and turns == [1, 2, 1] and a.browser.done == [1, 2]
+
+
+async def test_the_user_ends_a_wait(tmp_path):
+    a, log = live(tmp_path, [('wait', {}), ('done', {'result': 'ok'})])
+    async def pause(n): await asyncio.sleep(30)
+    a.browser.pause = pause
+    a.say('look at the page')
+    while a.step < 1: await asyncio.sleep(0.002)
+    a.say('go on'); await asyncio.wait_for(a.task, 3)
+    assert a.status == 'done'
+
+
+async def test_live_tools_leave_out_why_except_for_questions():
+    need = {t['function']['name']: t['function']['parameters']['required'] for t in A.LIVE_TOOLS}
+    assert need['click_at'] == ['why', 'x', 'y'] and need['click'] == ['id'] and 'why' in need['use_real_mouse'] and 'why' in A.NEEDED['click']['required']
+    assert next(t for t in A.LIVE_TOOLS if t['function']['name'] == 'wait')['function']['parameters']['properties'] == {}
+
+
+def bursting(tmp_path, *calls):
+    a, log = live(tmp_path, list(calls) + [('done', {'result': 'ok'})])
+    a.engine.burst = 3
+    return a, log
+
+
+async def test_burst_up_to_the_limit_from_one_look(tmp_path):
+    a, log = bursting(tmp_path, [('click', {'id': 1}), ('press_keys', {'keys': ['up']}), ('click', {'id': 3}), ('click', {'id': 4})], ('click', {'id': 5}))
+    looks, look, hurry, click = [], a.browser.look, [], a.browser.click
+    async def counted(): looks.append(len(a.browser.done)); return await look()
+    async def noted(id, *k): hurry.append(a.browser.hurry); return await click(id, *k)
+    a.browser.look, a.browser.click = counted, noted
+    await go(a, 'do it')
+    assert a.browser.done == [1, ['up'], 3, 5] and looks == [0, 3, 4]        # fewer than the limit is fine too
+    assert hurry == [0.2, None, None] and a.browser.hurry is None            # only between the actions of a burst
+    assert a.engine.acts[1]['results']['x3'].startswith('Not done: at most 3')
+
+
+async def test_without_bursts_only_the_first_call_counts(tmp_path):
+    a, log = live(tmp_path, [[('click', {'id': 1}), ('click', {'id': 2})], ('done', {'result': 'ok'})])
+    await go(a, 'do it')
+    assert a.browser.done == [1] and a.engine.acts[1]['results']['x1'].startswith('Not done')
+
+
+async def test_burst_ends_at_a_failure_or_a_new_page(tmp_path):
+    a, log = bursting(tmp_path, [('click', {'id': 1}), ('click', {'id': 2}), ('click', {'id': 3})])
+    click = a.browser.click
+    async def broken(id, *k):
+        if id == 2: raise ToolError('gone')
+        return await click(id, *k)
+    a.browser.click = broken
+    await go(a, 'do it')
+    assert a.browser.done == [1] and 'failed' in a.engine.acts[1]['results']['x2']
+    a, log = bursting(tmp_path / 'b', [('click', {'id': 1}), ('click', {'id': 2})])
+    a.browser.same = False
+    await go(a, 'do it')
+    assert a.browser.done == [1] and 'another page' in a.engine.acts[1]['results']['x1']
+
+
+async def test_burst_cannot_end_the_task_unseen(tmp_path):
+    a, log = bursting(tmp_path, [('click', {'id': 1}), ('done', {'result': 'early'})])
+    await go(a, 'do it')
+    assert [d['text'] for k, d in log if k == 'answer'] == ['ok'] and 'first see' in a.engine.acts[1]['results']['x1']

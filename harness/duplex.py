@@ -46,9 +46,10 @@ class Live:
     async def say(self, text): await self.send({'type': 'standalone_event', 'content': text, 'event_id': f'typed-{self.n}'})
     async def result(self, call_id, text): await self.send({'type': 'tool_result', 'tool_call_id': call_id, 'content': text})
 
-    async def beat(self, picture, require=0, single=True):
+    async def beat(self, picture, require=0, calls=1):
+        """calls: how many the model may make at most. It can always make fewer."""
         self.n += 1
-        await self.send({'type': 'input.append', 'input': {'input_id': f'u{self.n}', 'audio_base64': SILENCE, 'sample_rate': 16000, 'video_frames': [picture], 'hints': {'require_action': require, 'single_call': single}}})
+        await self.send({'type': 'input.append', 'input': {'input_id': f'u{self.n}', 'audio_base64': SILENCE, 'sample_rate': 16000, 'video_frames': [picture], 'hints': {'require_action': require, 'max_calls': calls, 'single_call': calls == 1}}})
         while True:
             m = await self.get()
             self.used = (m.get('metrics') or m).get('kv_cache_length') or self.used
@@ -86,6 +87,10 @@ RULES = """
 
 This is a live session. Every beat shows the current screen, and in every beat you do the one next action. You see what it did before the next beat.
 """
+MANY = '''
+
+This is a live session. Every beat shows the current screen, and in every beat you act: with one action, or with up to {} when they belong together and you need not see the screen in between, such as typing an answer and clicking its button. Use only what is on the current screen. If you need to see what an action does, send only that one. You see what they did in the next beat.
+'''
 THINK = 'Before each action think in one short sentence: what does the screen show, and is "Finished when" reached? If it is, call done and do nothing more.'
 NO_THINK = 'Act at once. If the screen shows that "Finished when" is reached, the action is done.'
 
@@ -94,9 +99,12 @@ class LiveEngine:
     """Same use as engine.Engine, but the actions come out of one running live session."""
     live = True
     thinking = True                                                  # False: it acts at once in every beat (--no-think, /think off)
+    delay = None                                                     # seconds between an action and the next look; None: until the page reacts (--delay, /delay)
+    burst, burst_delay = 1, 0.2                                      # the most actions from one look at the screen, and the seconds between them (--burst, --burst-delay, /burst)
     def __init__(self, url=None, key=None, args=(), env=None):
         self.server, self.context = Server('live', url, key, args, env), CONTEXT
-        self.session = self.call = self.shown = self.setup = None
+        self.session = self.shown = self.setup = None
+        self.open_calls = []                                         # calls that have no result yet
         self.last, self.beats, self.opened = {}, 0, 0
 
     @property
@@ -130,20 +138,21 @@ class LiveEngine:
 
     async def end(self):
         """Ends the live session. The next act() opens a fresh one from the saved state."""
-        s, self.session, self.call, self.shown = self.session, None, None, None
+        s, self.session, self.open_calls, self.shown = self.session, None, [], None
         if s:
             await s.close()
             await asyncio.sleep(0.2)                                 # the engine frees the session after the socket
 
-    async def act(self, opening, tools, screen, picture, result=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
-        """The next action. opening() gives the system text for a new session: the task and everything known so far."""
-        setup = (tools, self.thinking)                               # a session keeps what it was opened with
+    async def act(self, opening, tools, screen, picture, results=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
+        """The next action, or up to `burst` of them. opening() gives the system text for a new session: the task and everything known so far.
+        results: what the last calls did, by their id."""
+        setup = (tools, self.thinking, self.burst)                             # a session keeps what it was opened with
         if self.session and (self.used > compaction.threshold(self.context) or setup != self.setup):
             await self.end()
         if not self.session:
             s = Live(self.server)
-            await s.open(opening() + RULES + (THINK if self.thinking else NO_THINK), tools, budget=160)       # room for a whole action in one beat; the beat ends with the action
-            self.session, self.setup, result = s, setup, None
+            await s.open(opening() + (RULES if self.burst == 1 else MANY.format(self.burst)) + (THINK if self.thinking else NO_THINK), tools, budget=min(1600, 160 * self.burst))       # room for whole actions in one beat; the beat ends with the last one allowed
+            self.session, self.setup = s, setup
             self.opened += 1
         s, t0 = self.session, time.time()
         text = ('CURRENT SCREEN\n' + screen) if screen != self.shown else 'The text on the screen is the same as before.'
@@ -152,22 +161,22 @@ class LiveEngine:
             text += '\n\nATTENTION\n' + attention
         if goal:
             text += '\n\n' + goal
-        if self.call:                                                # every call gets its result, together with the new screen
-            await s.result(self.call, (result or 'ok') + '\n' + text)
-            self.call = None
-        else:
-            await s.say(((result + '\n') if result else '') + text)
+        calls, self.open_calls = self.open_calls, []
+        for n, id in enumerate(calls, 1):                            # every call gets its result, the last one together with the new screen
+            await s.result(id, (results or {}).get(id, 'ok') + ('\n' + text if n == len(calls) else ''))
+        if not calls:
+            await s.say(text)
         out = {'think': '', 'text': '', 'calls': [], 'finish': None}
         try:
             for i in range(24):
-                async for m in s.beat(picture or BLANK, 1 if self.thinking and i < (14 if think else 1) else 2):
+                async for m in s.beat(picture or BLANK, 1 if self.thinking and i < (14 if think else 1) else 2, calls=self.burst):
                     if m['type'] == 'response.think.delta':
                         t = ''.join(x.get('text', '') for x in m['steps']); out['think'] += t
                         on_think and on_think(t)
                     elif m['type'] == 'response.tool_call.done':
                         c = m.get('call') or {}
-                        self.call = m['tool_call_id']
-                        out['calls'].append({'id': self.call, 'name': c.get('name', ''), 'args': c.get('arguments') if isinstance(c.get('arguments'), dict) else None})
+                        self.open_calls.append(m['tool_call_id'])
+                        out['calls'].append({'id': m['tool_call_id'], 'name': c.get('name', ''), 'args': c.get('arguments') if isinstance(c.get('arguments'), dict) else None})
                 self.beats += 1
                 if out['calls'] or waiting():
                     break

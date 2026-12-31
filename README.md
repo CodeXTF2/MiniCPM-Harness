@@ -19,11 +19,17 @@ Then build the model server, using the official llama.cpp-omni or [my optimized 
 ## Usage
 
 ```powershell
-.\agent.ps1              # turn mode
-.\agent.ps1 --live       # live mode: full duplex, faster, less thinking
+.\agent.ps1              # live mode: full duplex, faster, less thinking
+.\agent.ps1 --turn       # turn mode: slower, thinks more
 .\agent.ps1 --no-think   # skip thinking, works in both modes
+.\agent.ps1 --delay 0.5  # fixed wait after every action, from 0 seconds upwards
+.\agent.ps1 --burst 3    # up to 3 actions from one look, 0.2 s apart (--burst-delay)
 .venv\Scripts\python.exe -m harness.cli "request"   # single request, no TUI
 ```
+
+Without `--delay` (or `HARNESS_DELAY`), live mode looks again as soon as the page reacts, after 0.2 s at the latest. `/delay 0.5` and `/delay auto` change it while it runs. A newly opened page always gets up to 0.8 s to load.
+
+With `--burst N` (or `HARNESS_BURST`) the model may send up to N actions at once; it decides how many. A burst ends early when an action fails or another page or window opens. `/burst 3 0.2` changes it while it runs, `/burst 1` turns it off. It is off by default: on pages that change with every click, the model tends to guess ahead.
 
 Type a request, or a correction while it works. Esc stops, `continue` resumes, `/help` lists the commands.
 
@@ -47,10 +53,10 @@ python tools\server\agent-serve.py live --models D:\models --host 0.0.0.0 --port
 
 # client
 $env:HARNESS_API_KEY = 'KEY'
-.\agent.ps1 --live --api http://HOST:8080
+.\agent.ps1 --api http://HOST:8080
 ```
 
-Use `turn` instead of `live` for turn mode. Screenshots and page text are sent to the server, so use HTTPS or a trusted network. Only the fork's servers have been tested.
+For turn mode, use `turn` instead of `live` on the server and add `--turn` on the client. Screenshots and page text are sent to the server, so use HTTPS or a trusted network. Only the fork's servers have been tested.
 
 ## Prompt and rules
 

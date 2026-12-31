@@ -42,7 +42,7 @@ TOOLS = [
     tool('switch_tab', 'Show another browser tab, or close it', {'number': I, 'close': B}, ['number']),
     tool('answer_dialog', 'Answer an open message box of a web page', {'accept': B, 'text': S}, ['accept']),
     tool('read_page', 'Get the full text of the whole page, also the parts not on screen. Give find to get only the parts about something', {'find': S, 'part': {'type': 'integer', 'description': 'Which part of a long text, starting at 1'}}),
-    tool('wait', 'Wait for something that is loading or running', {'seconds': {'type': 'integer', 'minimum': 1, 'maximum': 60}}, ['seconds']),
+    tool('wait', 'Do nothing this turn, because something is still loading or running. It ends as soon as something changes. seconds: only to wait for a fixed time', {'seconds': {'type': 'integer', 'minimum': 1, 'maximum': 60}}),
     tool('open_app', 'Open or switch to an installed Windows app, such as Notepad. Not for websites', {'name': S}, ['name']),
     tool('list_windows', 'List the open app windows'),
     tool('use_real_mouse', 'Only when an app ignored background clicks or typing: ask the user to lend you the real mouse and keyboard for this app'),
@@ -56,6 +56,21 @@ TOOLS = [
     tool('done', 'The whole task is finished. This ends it. Call it as soon as that is so, and not before',
          {'evidence': {'type': 'string', 'description': 'What on the current screen or in the results shows that "Finished when" is reached'}, 'result': {'type': 'string', 'description': 'The complete answer or result for the user'}}, ['evidence', 'result']),
 ]
+
+
+def brief(t):
+    """For live mode. Leaving out why saves the time to write it; the question before risky actions needs it in two tools. A wait always ends with the next change."""
+    f = t['function']
+    p, out = f['parameters'], ('why', 'seconds')
+    if f['name'] in ('click_at', 'use_real_mouse'):
+        return t
+    f = f | {'parameters': p | {'properties': {k: v for k, v in p['properties'].items() if k not in out}, 'required': [k for k in p['required'] if k not in out]}}
+    return t | {'function': f | {'description': f['description'].split(' seconds: ')[0]}}
+
+
+LIVE_TOOLS = [brief(t) for t in TOOLS]
+QUIET = ('note', 'step_done', 'replan', 'write_file', 'read_file', 'list_windows')     # leave the screen as it is
+IN_BURST = ('click', 'click_at', 'type_text', 'press_keys', 'choose_option', 'scroll', 'drag', 'note', 'step_done', 'write_file')   # another action may follow without a look
 NEEDED = {t['function']['name']: t['function']['parameters'] for t in TOOLS}
 ON_SCREEN = {'click', 'click_at', 'drag', 'type_text', 'press_keys', 'choose_option', 'scroll', 'go_back'}
 
@@ -92,8 +107,9 @@ class Agent:
         self.workspace = self.root / 'workspace'
         self.browser = browser or Browser()
         self.live = getattr(engine, 'live', False)                   # one running session, an action every beat (duplex.py)
-        self.browser.quick = self.live
         self.desktop = desktop or Desktop(status=lambda s: self.emit('status', text=s))
+        self.browser.quick = self.desktop.quick = self.live
+        self.browser.delay = self.desktop.delay = lambda: getattr(engine, 'delay', None)      # can change at any time
         self.inbox, self.asking, self.task = [], None, None
         self.rules = rules or Rules()
         self.browser.never = self.desktop.never = self.rules.never
@@ -252,7 +268,7 @@ class Agent:
             parts.append(OLDER + '\n\n' + compaction.render(self.digest))
         if self.history:
             parts.append('Your last actions, oldest first. This work is done, go on from here:\n' + compaction.serialize(self.history))
-        self.told = (len(self.history), self.plan_text(), list(self.notes))
+        self.told = self.plan_text()
         return '\n\n'.join(parts)
 
     async def live_turn(self, screen):
@@ -260,15 +276,14 @@ class Agent:
         for attempt in range(3):
             await self.engine.ensure(lambda s: self.emit('status', text=s))
             self.emit('thinking')
-            count, plan, notes = getattr(self, 'told', (0, '', []))
-            new = [h['result'] for h in self.history[count:] if 'result' in h]
+            plan = getattr(self, 'told', '')
             attention = list(self.hints)
             if self.plan_text() != plan:
                 attention.append('The plan now:\n' + self.plan_text())
-            self.told = (len(self.history), self.plan_text(), list(self.notes))
+            self.told = self.plan_text()
             goal = f'Finished when: {self.done_when}. Is that so now? Then call done. If not, do the next action.'
             try:
-                r = await self.engine.act(self.opening, TOOLS, f'{screen["head"]}\n{screen["text"][:9000] or "(no text)"}', screen['b64'], '\n'.join(new) or None,
+                r = await self.engine.act(self.opening, LIVE_TOOLS, f'{screen["head"]}\n{screen["text"][:9000] or "(no text)"}', screen['b64'], getattr(self, 'answers', None),
                                           '\n'.join(attention), goal=goal, think=self.stale > 0, waiting=lambda: bool(self.inbox), on_think=lambda s: self.emit('think', text=s))
                 self.emit('thought', text=r['think'].strip())
                 if not r['calls'] and self.inbox:
@@ -377,34 +392,79 @@ Give:
                     raise EngineError('this step does not fit into the context of the model') from None
                 continue
             self.last_url, self.private, self.show_picture, self.hints = screen['url'], screen.get('private', False), False, []
-            self.step += 1
-            self.since_step += 1
-            call = r['calls'][0] if r['calls'] else None
-            if not call or call['name'] not in NEEDED or call['args'] is None:
-                self.hints.append('Your last reply was not a valid tool call. Call exactly one tool with all its parameters.')
-                self.log(kind='invalid', raw=str(r)[:500])
-                self.stale += 1
-                if self.stale > 8:
-                    await self.rethink(screen)
-                continue
-            name, args = call['name'], call['args']
-            if name == 'done' and self.inbox:                        # decided before the model could hear what the user just said
-                self.history.append({'name': name, 'args': args, 'result': 'Not ended yet: the user said something at the same moment.', 'step': self.step})
-                continue
-            if name == 'done':
-                return self.end(args)
-            self.emit('action', name=name, args=args, step=self.step)
-            result, ok = await self.act(name, args, screen)
-            after = await self.look() if name not in ('note', 'step_done', 'replan', 'write_file', 'read_file', 'list_windows') else screen
-            result = self.judge(name, args, screen, after, result, ok)
-            self.history.append({'name': name, 'args': args, 'result': result, 'step': self.step})
-            self.log(kind='action', name=name, args=args, result=result, think=r['think'][:1500], url=after['url'], context=self.engine.used)
-            self.emit('result', text=result, ok=ok)
-            self.save()
+            after = await self.carry_out(r, screen)
+            if after is None:
+                return
             before = after
             if self.stale >= 6:
                 await self.rethink(after)
             await self.compact_if_full()
+
+    async def carry_out(self, r, screen):
+        """The call of this turn. In live mode up to `burst` calls (--burst) from one look at the screen: nothing is looked at in between,
+        but the first one that fails or leads to another page ends it. Returns the screen after it, or None when the task has ended."""
+        most = getattr(self.engine, 'burst', 1) if self.live else 1
+        calls, acted, stop = r['calls'] or [None], False, ''
+        self.answers = {}                                            # live: what every call gets as its result
+        for n, call in enumerate(calls if self.live else calls[:1]):
+            if stop or n >= most:
+                self.answers[call['id']] = f'Not done: {stop or f"at most {most} at once"}. Look at the screen now.'
+                continue
+            self.step += 1
+            self.since_step += 1
+            if not call or call['name'] not in NEEDED or call['args'] is None:
+                self.hints.append('Your last reply was not a valid tool call. Call exactly one tool with all its parameters.')
+                self.log(kind='invalid', raw=str(r)[:500])
+                self.stale += 1
+                stop = 'the call before it was not valid'
+                if call:
+                    self.answers[call['id']] = 'ERROR: not a valid call'
+                if self.stale > 8:
+                    await self.rethink(screen)
+                continue
+            name, args = call['name'], call['args']
+            if name == 'done' and (self.inbox or acted):             # decided before the model could hear the user, or see what its last action did
+                stop = 'the user said something at the same moment' if self.inbox else 'first see what your last action did'
+                result = self.answers[call['id']] = f'Not ended yet: {stop}.'
+                self.history.append({'name': name, 'args': args, 'result': result, 'step': self.step})
+                continue
+            if name == 'done':
+                self.end(args)
+                return None
+            follows = name in IN_BURST and n + 1 < min(most, len(calls))
+            self.emit('action', name=name, args=args, step=self.step)
+            self.surface.hurry = self.engine.burst_delay if follows else None
+            try:
+                result, ok = await self.act(name, args, screen)
+            finally:
+                self.browser.hurry = self.desktop.hurry = None
+            acted = acted or name not in QUIET
+            stop = await self.interrupted(name, ok) if n + 1 < len(calls) else ''
+            if not follows or stop:                                  # the last one: now look
+                if follows and ok and name not in QUIET:
+                    await self.surface.settle()
+                after = await self.look() if acted else screen
+                result = self.judge(name, args, screen, after, result, ok)
+                screen = after
+            self.answers[call['id']] = result
+            self.history.append({'name': name, 'args': args, 'result': result, 'step': self.step})
+            self.log(kind='action', name=name, args=args, result=result, think=r['think'][:1500], url=screen['url'], context=self.engine.used)
+            self.emit('result', text=result, ok=ok)
+            self.save()
+        return screen
+
+    async def interrupted(self, name, ok):
+        """Why the next action of a burst must not follow, or ''."""
+        if not ok:
+            return 'the action before it failed'
+        if self.inbox:
+            return 'the user said something'
+        if name not in IN_BURST:
+            return 'the screen has changed'
+        try:
+            return '' if name in QUIET or await self.surface.seen() else 'another page or window has come up'
+        except ToolError:
+            return 'the screen has changed'
 
     def hear(self, text):
         self.extra.append(text)
@@ -462,7 +522,7 @@ Give:
         if ok and name in ON_SCREEN and same:
             k = (before['url'], before['text'], self.key(name, args))
             self.dead[k] = self.dead.get(k, 0) + 1
-            result += '. Nothing on the screen changed'
+            result += '. Nothing on the screen changed' + (' so far. If it may need a moment, call wait instead of repeating it' if self.live else '')
             self.show_picture = True
         elif ok and name in ON_SCREEN and before['url'] != after['url']:
             result += f'. Now on {after["head"].splitlines()[0]}'
@@ -620,7 +680,7 @@ Say what the problem is, a clearly different approach (another control, another 
         text, dead = await self.surface.press([str(k) for k in keys][:10])
         # The model loses count in games, so the count is part of the result.
         self.presses += len(keys[:10]) - len(dead)
-        return text + (f'. No effect from: {", ".join(dead)}' if dead else '') + f'. Key presses with an effect so far: {self.presses}'
+        return text + (f'. No effect from: {", ".join(dead)}' if dead else '') + f'. Key presses {"" if self.live else "with an effect "}so far: {self.presses}'
 
     async def do_choose_option(self, a):
         if self.surface is not self.browser:
@@ -658,6 +718,20 @@ Say what the problem is, a clearly different approach (another control, another 
         return f'Full page text, part {part} of {n}:\n' + text[(part - 1) * size:part * size]
 
     async def do_wait(self, a):
+        if not a.get('seconds'):                                     # a turn without an action: it looks again when something has changed
+            n = 1
+            for h in reversed(self.history):
+                if h.get('name') != 'wait':
+                    break
+                n += 1
+            pause = asyncio.ensure_future(self.surface.pause(n))
+            while not pause.done() and not self.inbox:
+                await asyncio.wait({pause}, timeout=0.2)
+            if not pause.done():
+                pause.cancel()
+                return 'the user said something'
+            await pause
+            return 'waited'
         s = min(60, max(1, int(a['seconds'])))
         for _ in range(s * 5):
             await asyncio.sleep(0.2)

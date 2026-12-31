@@ -20,7 +20,8 @@ REFUSED_EXE = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', '
 
 
 class Desktop:
-    kind = 'desktop'
+    kind, quick = 'desktop', False                                   # quick: live mode, as in browser.py
+    delay, hurry = staticmethod(lambda: None), None
     never = frozenset(NEVER)                                         # what stays blocked here, from prompt.md
 
     def __init__(self, dry=False, status=lambda s: None):
@@ -105,13 +106,27 @@ class Desktop:
             return await self.raw(op, **args | {'window': self.window})
 
     async def settle(self):
-        await asyncio.sleep(0.45)
+        if self.hurry is not None:
+            return await asyncio.sleep(self.hurry)
+        fixed = self.delay() if self.quick else None
+        await asyncio.sleep(fixed if fixed is not None else 0.2 if self.quick else 0.45)
         if self.dry:
             return
         if self.real:
             self.window = (await self.raw('user.idle'))['window']    # dialogs and new windows of the app become the target
         else:
             await self.follow()
+
+    async def seen(self):
+        before = self.window
+        if self.real:
+            self.window = (await self.raw('user.idle'))['window']
+        else:
+            await self.follow()
+        return self.window == before
+
+    async def pause(self, n):
+        await asyncio.sleep(min(8, 2 ** (n - 1)))
 
     async def follow(self):
         w = await self.raw('bg.active', window=self.window, pid=self.pid)

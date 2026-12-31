@@ -10,7 +10,8 @@
   const open = window.open; window.open = function (url, name, features) { return open.call(window, url, name, /noopener|noreferrer/.test(features) ? 'noopener' : undefined); };
   const write = Document.prototype.open; Document.prototype.open = function (...a) { return a.length > 2 ? window.open(...a) : write.apply(this, a); };   // onclick="open(...)" ends up here
   const ids = new WeakMap(), byId = new Map(), watched = new WeakSet(), noisy = new Map(), invalid = [];
-  let next = 1, mutations = 0, lastInput = 0, idle = false, snapshot = null;
+  let next = 1, mutations = 0, lastInput = 0, idle = false, snapshot = null, effects = 0, before = 0, seen = 0, waiting = null, looked = false;
+  const own = new WeakMap(), shown = new Map();
   const CONTROL = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[role=button],[role=link],[role=tab],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=checkbox],[role=radio],[role=switch],[role=option],[role=combobox],[role=textbox],[role=searchbox],[role=slider],[role=gridcell][tabindex],[role=treeitem],[onclick]';
   const NATIVE = 'a[href],button,input,select,textarea,summary,[contenteditable]:not([contenteditable=false])';
   const EDITABLE = 'textarea,input:not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=checkbox]):not([type=radio]):not([type=file])';
@@ -24,20 +25,28 @@
   const within = (e, a) => { for (; e; e = up(e)) if (e === a) return true; return false; };
   const share = r => Math.max(0, Math.min(r.x + r.w, innerWidth) - Math.max(r.x, 0)) * Math.max(0, Math.min(r.y + r.h, innerHeight) - Math.max(r.y, 0)) / (innerWidth * innerHeight);
 
+  // For reacted(): a part that keeps changing long after the last input moves on its own, and is no effect of anything.
+  const moves = e => { for (; e; e = up(e)) if (own.get(e)?.n > 2) return true; return false; };
+  const effect = (m, e, now) => {
+    if (m.type === 'attributes' && !/^(hidden|open|src|aria-)/.test(m.attributeName)) return false;       // a button that lights up is not the answer yet
+    if (now - lastInput > 600 && document.readyState === 'complete') { const o = own.get(e) || { n: 0, at: 0 }; if (now - o.at > 100) { o.n++; o.at = now; own.set(e, o); } }
+    return !moves(e);
+  };
   // Counts changes, and remembers the parts of the page that change without any input (ads, clocks).
   const watch = root => { if (watched.has(root)) return; watched.add(root); new MutationObserver(list => {
-    const c = window.__agentCursor, now = performance.now(); let own = false;
+    const c = window.__agentCursor, now = performance.now(); let any = false, real = false;
     for (const m of list) {
       if (m.target === c || [...m.addedNodes, ...m.removedNodes].includes(c)) continue;
-      own = true;
-      const e = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+      any = true;
+      const e = m.target.nodeType === 1 ? m.target : m.target.parentElement || m.target.host;
+      if (e && effect(m, e, now)) real = true;
       if (e && (idle || (now - lastInput > 1500 && document.readyState === 'complete'))) noisy.set(e, (noisy.get(e) || 0) + (idle ? 2 : 1));
     }
     if (noisy.size > 300) for (const e of noisy.keys()) if (!e.isConnected || noisy.size > 600) noisy.delete(e);
-    if (own) mutations++;
+    if (any) mutations++; if (real) { effects++; waiting?.(); }
   }).observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'value', 'hidden', 'open', 'src', 'aria-expanded', 'aria-checked', 'aria-selected'] }); };
   document.documentElement ? watch(document.documentElement) : addEventListener('DOMContentLoaded', () => watch(document.documentElement));
-  for (const t of ['keydown', 'mousedown', 'input']) addEventListener(t, () => { lastInput = performance.now(); }, true);
+  for (const t of ['keydown', 'mousedown', 'input']) addEventListener(t, () => { lastInput = performance.now(); if (t !== 'input') before = effects; else { effects++; waiting?.(); } }, true);
   addEventListener('invalid', e => invalid.push(`${name(e.target) || kind(e.target)}: ${e.target.validationMessage}`), true);
   const noise = () => [...noisy].filter(([e, n]) => n > 1 && e.isConnected && share(rect(e)) < .33).map(([e]) => e);
 
@@ -220,10 +229,20 @@
     return e || boxes()[0] || d;
   }
 
+  const core = s => s.replace(/(" = "|" ?\()[^]*/, '"').replace(/\s*\d+/g, '');                    // what a control is, without its value, state and counters
+
   window.__agent = {
+    // Answers when the last input has changed something and that is drawn, at the latest after ms. A new page first gets up to parse ms to be read in.
+    reacted(ms, parse) { return new Promise(done => {
+      const drawn = () => { waiting = null; clearTimeout(timer); const t = setTimeout(done, 50); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); done(); })); };
+      const timer = setTimeout(drawn, document.readyState === 'loading' ? Math.max(ms, parse) : ms);
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', drawn); else if (effects !== before) drawn(); else waiting = drawn;
+    }); },
+    sinceLook() { before = seen; },                                                          // reacted() then answers to any change after the last look
     look() {
+      shown.clear(); seen = effects; looked = true;
       const o = outline(false, 7000), s = big(), screen = s === root() ? innerHeight : s.clientHeight, below = Math.max(0, s.scrollHeight - s.scrollTop - screen);
-      return { url: location.href, title: document.title, text: o.lines.map(l => l.s).join('\n'), controls: o.controls, pictures: o.pictures + o.foreign, captcha: captchas().some(e => inView(rect(e))) || /\/sorry\/index/.test(location.href),
+      return { url: location.href, title: document.title, text: o.lines.map(l => { const m = /^\[(\d+)\] ([^]*)/.exec(l.s); if (m) shown.set(+m[1], core(m[2])); return l.s; }).join('\n'), loading: document.readyState === 'loading', controls: o.controls, pictures: o.pictures + o.foreign, captcha: captchas().some(e => inView(rect(e))) || /\/sorry\/index/.test(location.href),
         above: Math.round(s.scrollTop / screen * 10) / 10, below: Math.round(below / screen * 10) / 10, w: innerWidth, h: innerHeight, dpr: devicePixelRatio };
     },
     captchaAt(x, y) { return captchas().map(rect).some(r => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h); },
@@ -245,7 +264,8 @@
       c.style.display = ''; c.style.transform = `translate(${x - 2}px,${y - 2}px)`;
     },
     hideCursor(on) { if (window.__agentCursor) window.__agentCursor.style.display = on ? 'none' : ''; },
-    read() { return outline(true, 400000).lines.map(l => l.s).join('\n'); },
+    looked() { return looked; },
+    read() { looked = true; return outline(true, 400000).lines.map(l => l.s).join('\n'); },
     count() { let n = mutations; for (const f of document.querySelectorAll('iframe')) try { n += f.contentWindow.__agent?.count() || 0; } catch {} return n; },
     pulse() {
       const moving = document.getAnimations().filter(a => { const t = a.effect?.getComputedTiming(); return a.playState === 'running' && a.effect?.target !== window.__agentCursor && t && t.endTime - (t.localTime || 0) < 1000; }).length;
@@ -261,8 +281,10 @@
     },
     // Where to click a control, after bringing it into view. Reports what covers it, if anything.
     locate(id) {
+      if (!looked) return { error: 'new page' };                                               // its numbers start at 1 again and mean other controls
       const e = get(id); if (!e) return { error: 'gone' };
       const f = field(e), win = e.ownerDocument.defaultView, label = describe(e).replace(/^\[\d+\] /, ''); if (f.matches(':disabled')) return { error: 'disabled' };
+      if (shown.has(id) && shown.get(id) !== core(label) && !moves(e)) { shown.set(id, core(label)); return { error: 'changed', label }; }
       let cover = null;
       const spot = () => {
         const o = offset(e.ownerDocument), lines = [...e.getClientRects()].filter(r => r.width > 1 && r.height > 1); if (!lines.length) { const b = box(e); if (b.width > 1 && b.height > 1) lines.push(b); }
@@ -296,6 +318,7 @@
     value(id) { const e = get(id); return e ? (e.isContentEditable ? e.innerText : e.value ?? '') : null; },
     state(id) { const e = get(id); return e ? state(e).replace(' (focused)', '') : ''; },
     choose(id, text) {
+      if (!looked) return { error: 'another page has come in. Look at the current screen' };
       const e = get(id); if (!e) return { error: 'this list is no longer on the page. Use a number from the current screen' }; if (e.tagName !== 'SELECT') return { error: 'not a list; click it and then click the option' }; if (e.matches(':disabled')) return { error: 'this list is disabled right now' };
       const t = clean(text, 999).toLowerCase(), all = [...e.options], is = f => all.find(o => f(clean(o.text, 999).toLowerCase(), o.value.toLowerCase())), o = is((a, v) => a === t || v === t) || t && (is(a => a.startsWith(t)) || is(a => a.includes(t)));
       if (!o || o.disabled) return { error: `${o ? 'this option is disabled' : 'no such option'}. Options: ` + all.filter(o => !o.disabled).slice(0, 40).map(o => clean(o.text, 40)).join(' | ') };
