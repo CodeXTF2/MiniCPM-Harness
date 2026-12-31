@@ -43,7 +43,7 @@ class Screen:
     async def find(self, id): return {'label': self.label, 'kind': 'button', 'type': '', 'editable': False}
     async def click(self, id, *a): self.done.append(id); self.n += self.moves; return f'clicked {self.label}'
     async def press(self, keys): self.done.append(keys); self.n += self.moves; return 'pressed ' + ', '.join(keys), [] if self.moves else keys
-    async def open_url(self, url): self.done.append(url); return 'opened ' + url
+    async def open_url(self, url, incognito=False): self.done.append(url); return 'opened ' + url
     async def read(self): return '\n'.join(f'line {i} about cats' if i == 700 else f'line {i}' for i in range(2000))
 
 

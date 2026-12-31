@@ -27,8 +27,8 @@ def tool(name, description, params=None, need=()):
 
 
 TOOLS = [
-    tool('search_web', 'Search Google in your browser', {'query': S}, ['query']),
-    tool('open_url', 'Open a web address in your browser', {'url': S}, ['url']),
+    tool('search_web', 'Search Google in your browser. incognito as in open_url', {'query': S, 'incognito': B}, ['query']),
+    tool('open_url', 'Open a web address in your browser. incognito opens it in an incognito window, which stays in use until you switch tabs; use it only when the user asks for it', {'url': S, 'incognito': B}, ['url']),
     tool('click', 'Click a numbered control', {'id': I, 'double': B, 'right': B}, ['id']),
     tool('click_at', 'Click a point on the picture. x and y are 0 to 1000 from the top left', {'x': I, 'y': I, 'double': B}, ['x', 'y']),
     tool('drag', 'Press at the first point of the picture, move through the others and let go. For drawing, moving things, sliders. Points are [x, y] from 0 to 1000. For a circle or rectangle choose that shape in the app first, then drag from corner to corner',
@@ -106,7 +106,7 @@ class Agent:
         self.surface, self.desktop.real = self.browser, False
         self.hints, self.dead, self.states = [], {}, {}
         self.stale = self.rethinks = self.since_step = 0
-        self.show_picture, self.last_url, self.status, self.presses = True, None, 'idle', 0
+        self.show_picture, self.last_url, self.private, self.status, self.presses = True, None, False, 'idle', 0
         self.path = None
 
     # ── saving ──
@@ -117,7 +117,7 @@ class Agent:
             name = time.strftime('%Y%m%d-%H%M%S-') + (re.sub(r'\W+', '-', self.goal.lower())[:40].strip('-') or 'task')
             self.path = self.root / 'sessions' / name
             self.path.mkdir(parents=True, exist_ok=True)
-        d = {k: getattr(self, k) for k in self.FIELDS} | {'url': self.last_url if self.surface is self.browser else None}
+        d = {k: getattr(self, k) for k in self.FIELDS} | {'url': self.last_url if self.surface is self.browser else None, 'private': self.private}
         tmp = self.path / 'state.tmp'
         tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding='utf-8')
         tmp.replace(self.path / 'state.json')
@@ -147,7 +147,7 @@ class Agent:
         self.hints.append('This task was interrupted and is now resumed. Check the current screen before going on.')
         if (d.get('url') or '').startswith('http'):
             try:
-                await self.browser.open_url(d['url'])
+                await self.browser.open_url(d['url'], bool(d.get('private')))
             except ToolError as e:
                 self.hints.append(f'Could not reopen the last page: {e}')
 
@@ -285,7 +285,7 @@ class Agent:
 
     async def make_plan(self, text):
         past = ''.join(f'\nEarlier request: {short(q, 300)}\nResult: {short(a, 700)}\n' for q, a in self.past[-4:])
-        p = await self.engine.ask_json(f"""You plan work for an agent that can use a web browser, installed Windows apps, and text files on a Windows PC. The agent does the work itself, by clicking, typing and reading.
+        p = await self.engine.ask_json(f"""You plan work for an agent that can use a web browser (also incognito), installed Windows apps, and text files on a Windows PC. The agent does the work itself, by clicking, typing and reading.
 Today is {time.strftime('%A %d %B %Y')}.
 {past}
 New message from the user: {text}
@@ -370,7 +370,7 @@ Give:
                 r = await self.live_turn(screen) if self.live else await self.model(self.messages(screen, picture), tools=TOOLS, think=500 if not self.stale else 900, temperature=min(0.9, 0.4 + 0.1 * self.stale))
             except Interrupted:
                 continue
-            self.last_url, self.show_picture, self.hints = screen['url'], False, []
+            self.last_url, self.private, self.show_picture, self.hints = screen['url'], screen.get('private', False), False, []
             self.step += 1
             self.since_step += 1
             call = r['calls'][0] if r['calls'] else None
@@ -416,7 +416,7 @@ Give:
                 await self.browser.start()
                 if (self.last_url or '').startswith('http'):
                     try:
-                        await self.browser.open_url(self.last_url)
+                        await self.browser.open_url(self.last_url, self.private)
                     except ToolError:
                         pass
                 return await self.browser.look()
@@ -537,11 +537,11 @@ Say what the problem is, a clearly different approach (another control, another 
     # Each do_* returns a short result for the history, or raises ToolError.
     async def do_search_web(self, a):
         self.surface = self.browser
-        return await self.browser.search(str(a['query']))
+        return await self.browser.search(str(a['query']), bool(a.get('incognito')))
 
     async def do_open_url(self, a):
         self.surface = self.browser
-        return await self.browser.open_url(str(a['url']))
+        return await self.browser.open_url(str(a['url']), bool(a.get('incognito')))
 
     async def allow(self, label, words):
         """Asks the user before something that cannot be undone and that the request does not cover."""

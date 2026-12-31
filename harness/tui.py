@@ -64,8 +64,8 @@ def lines(text, width, first='', style=FG, limit=None):
 
 # ── actions in plain words ── q puts a text in quotes and shortens it
 LABELS = {
-    'search_web': lambda a, q: f'Search {q(a["query"])}',
-    'open_url': lambda a, q: f'Open {a["url"]}',
+    'search_web': lambda a, q: f'Search {q(a["query"])}' + (' in incognito' if a.get('incognito') else ''),
+    'open_url': lambda a, q: f'Open {a["url"]}' + (' in incognito' if a.get('incognito') else ''),
     'click': lambda a, q: ('Double-click' if a.get('double') else 'Right-click' if a.get('right') else 'Click') + f' [{a["id"]}]',
     'click_at': lambda a, q: ('Double-click' if a.get('double') else 'Click') + f' at {a["x"]}, {a["y"]}',
     'drag': lambda a, q: f'Drag from {a["points"][0][0]}, {a["points"][0][1]} to {a["points"][-1][0]}, {a["points"][-1][1]}' + (f' through {len(a["points"]) - 2} points' if len(a["points"]) > 2 else ''),

@@ -181,6 +181,7 @@ class Browser:
     def _reset(self):
         self.sessions, self.order, self.tabs, self.current, self.waiting = {}, [], [], None, {}
         self.dialog, self.opened, self.awake = None, asyncio.Event(), None
+        self.private = set()                                         # incognito profiles: their data is gone when their last tab is closed
         self.nav, self.net, self.files, self.crashed = {}, {}, {}, set()  # sessions waiting for a new page, running requests, downloads, crashed tabs
 
     # ── connection ──
@@ -218,6 +219,7 @@ class Browser:
         self.downloads.mkdir(parents=True, exist_ok=True)
         await self.send('Browser.setDownloadBehavior', behavior='allow', downloadPath=str(self.downloads), eventsEnabled=True)
         await self.send('Target.setDiscoverTargets', discover=True)
+        self.private = set((await self.send('Target.getBrowserContexts'))['browserContextIds'])
         pid = next(p['id'] for p in (await self.send('SystemInfo.getProcessInfo'))['processInfo'] if p['type'] == 'browser')
         if pid != self.pid:                                          # a window from an earlier run stays where the user has it
             self.pid, self.known = pid, set(chrome_windows(pid))
@@ -418,14 +420,14 @@ class Browser:
         """Follows tabs that were opened or closed. A new tab becomes the current one."""
         def pages(r):
             return [t for t in r['targetInfos'] if t['type'] == 'page' and not t.get('subtype') and not t['url'].startswith('devtools:')]
+        private = set(self.private)
         found, note = pages(await self.send('Target.getTargets')), None
         if not found:                                                # Chrome was just started, or the last tab was closed
             try:
-                await self.send('Target.createTarget', url='about:blank', newWindow=True, background=True, windowState='minimized', left=60, top=40, width=1280, height=900)
+                await self._window()
             except ToolError:                                        # Chrome is just closing
                 await asyncio.wait({self.reader}, timeout=5)
                 raise ToolError(CLOSED) from None
-            await asyncio.to_thread(self._put_back, 5, self._saved_place())
             found = pages(await self.send('Target.getTargets'))
         for t in found:
             i = t['targetId']
@@ -449,9 +451,38 @@ class Browser:
         if self.current not in self.sessions:
             self.current, note = (self.order[-1] if self.order else None), 'the tab was closed'
         self.tabs = [next(t for t in found if t['targetId'] == i) for i in self.order]
+        for c in private - {t.get('browserContextId') for t in found}:
+            self.private.discard(c)
+            with contextlib.suppress(ToolError):
+                await self.send('Target.disposeBrowserContext', browserContextId=c)
         await self._wake()
         self._remember_place(10)
         return note
+
+    async def _window(self, **context):
+        """A new window behind all others."""
+        t = await self.send('Target.createTarget', url='about:blank', newWindow=True, background=True, windowState='minimized', left=60, top=40, width=1280, height=900, **context)
+        await asyncio.to_thread(self._put_back, 5, self._saved_place())
+        return t['targetId']
+
+    def _context(self):
+        """For new tabs: the incognito profile of the current tab, if it has one."""
+        c = next((t.get('browserContextId') for t in self.tabs if t['targetId'] == self.current), None)
+        return {'browserContextId': c} if c in self.private else {}
+
+    async def _incognito(self):
+        """Shows the incognito tab that is open, or opens a window for one."""
+        if self._context():
+            return
+        t = next((t['targetId'] for t in self.tabs if t.get('browserContextId') in self.private), None)
+        if not t:
+            c = (await self.send('Target.createBrowserContext'))['browserContextId']
+            await self.send('Browser.setDownloadBehavior', behavior='allow', downloadPath=str(self.downloads), eventsEnabled=True, browserContextId=c)
+            t = await self._window(browserContextId=c)
+            self.private.add(c)
+            await self._sync()
+        self.current = t
+        await self._wake()
 
     async def _wake(self):
         """Chrome draws a minimized window only once a second. A running screencast, of which no frame is ever sent, keeps the current tab at full speed."""
@@ -558,10 +589,11 @@ class Browser:
             b64 = None
         tabs = ''
         if len(self.tabs) > 1:
-            tabs = '\nTabs: ' + ' · '.join(f'{i}{"*" if t["targetId"] == self.current else ""} "{t["title"][:40]}"' for i, t in enumerate(self.tabs, 1)) + ' (* = shown)'
+            tabs = '\nTabs: ' + ' · '.join(f'{i}{"*" if t["targetId"] == self.current else ""} "{t["title"][:40]}"{" incognito" if t.get("browserContextId") in self.private else ""}' for i, t in enumerate(self.tabs, 1)) + ' (* = shown)'
         pos = ' · '.join(x for x in (f'{p["above"]} screens above' if p['above'] else '', f'{p["below"]} screens below, scroll to see them' if p['below'] else 'end of page') if x)
         blank = p['url'] == 'about:blank'
-        return {'head': (f'BROWSER: "{p["title"][:150]}" {p["url"][:200]}\n({pos}){tabs}' if not blank else f'BROWSER: empty tab. Use search_web or open_url.{tabs}'), 'text': p['text'], 'url': p['url'], 'captcha': p['captcha'],
+        private = bool(self._context())
+        return {'private': private, 'head': (f'BROWSER{" (incognito)" if private else ""}: "{p["title"][:150]}" {p["url"][:200]}\n({pos}){tabs}' if not blank else f'BROWSER{" (incognito)" if private else ""}: empty tab. Use search_web or open_url.{tabs}'), 'text': p['text'], 'url': p['url'], 'captcha': p['captcha'],
                 'visual': p['pictures'] >= 2 or p['controls'] < 4, 'b64': None if blank else b64, 'thumb': picture(base64.b64decode(b64)) if b64 else None}
 
     def take_events(self):
@@ -569,7 +601,7 @@ class Browser:
         return e
 
     # ── acting ──
-    async def open_url(self, url):
+    async def open_url(self, url, incognito=False):
         url = url.strip()
         if '://' not in url:
             url = 'https://' + url
@@ -577,9 +609,11 @@ class Browser:
             raise ToolError('only http and https addresses can be opened')
         await self.start()
         await self._sync()
+        if incognito:
+            await self._incognito()
         if self.current in self.crashed:                             # a crashed tab is replaced
             old = self.current
-            await self.send('Target.createTarget', url='about:blank', background=True)
+            await self.send('Target.createTarget', url='about:blank', background=True, **self._context())
             await self._sync()
             await self.send('Target.closeTarget', targetId=old)
         limit = self.NAV_LIMIT
@@ -597,12 +631,12 @@ class Browser:
         if r.get('errorText') and 'ERR_ABORTED' not in r['errorText']:
             raise ToolError(f'could not open {url}: {r["errorText"]}')
         await self.settle(10)
-        return f'opened {url}'
+        return f'opened {url}' + (' in incognito' if self._context() else '')
 
-    async def search(self, query):
+    async def search(self, query, incognito=False):
         for name, address in self.ENGINES.items():
             if name not in self.captcha_at:
-                await self.open_url(address + quote_plus(query))
+                await self.open_url(address + quote_plus(query), incognito)
                 if 'captchas' not in self.never or not await self.js('__agent.look().captcha'):
                     return f'searched {name} for "{query}"' + (f' ({" and ".join(self.captcha_at)} asked for a CAPTCHA)' if self.captcha_at else '')
                 self.captcha_at.append(name)
@@ -629,7 +663,7 @@ class Browser:
         if away and not self.loading():
             with contextlib.suppress(ToolError):
                 for address in dict.fromkeys(await self.js('__agent.wanted()', timeout=2, tries=1) or []):
-                    await self.send('Target.createTarget', url=address, background=True)
+                    await self.send('Target.createTarget', url=address, background=True, **self._context())
 
     async def _invalid(self):
         """Reports why the browser itself refused to send a form; its small bubble is not part of the page."""
@@ -852,7 +886,7 @@ class Browser:
         t = self.order[number - 1]
         if close:
             if len(self.order) == 1:                                 # Chrome itself would end with its last tab
-                await self.send('Target.createTarget', url='about:blank', background=True)
+                await (self._window() if self._context() else self.send('Target.createTarget', url='about:blank', background=True))
             await self.send('Target.closeTarget', targetId=t)
             for _ in range(20):
                 await asyncio.sleep(0.1)
