@@ -1,0 +1,4 @@
+<!doctype html><title>Long</title><style>body{margin:0;scroll-behavior:smooth}header{position:sticky;top:0;height:90px;background:#ddd;z-index:2}#in{height:200px;width:400px;overflow:auto;border:1px solid}</style>
+<header>Sticky header <button>Menu</button></header><div id=in></div><main></main><script>
+document.documentElement.style.scrollBehavior='smooth';in_=document.getElementById('in');for(let i=1;i<40;i++)in_.innerHTML+=`<p>row ${i}</p>`;
+document.querySelector('main').innerHTML=Array.from({length:60},(_,i)=>`<p style="height:60px;margin:0"><button onclick="document.title='hit ${i+1}'">Item ${i+1}</button></p>`).join('')</script>

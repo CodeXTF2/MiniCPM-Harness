@@ -1,0 +1,11 @@
+<!doctype html><title>Form</title><h1>Order</h1>
+<form action="done.html" onsubmit="event.preventDefault();out.textContent='sent '+new URLSearchParams(new FormData(this))">
+<p><label>Full name <input name=name></label><p><label for=m>Email</label> <input id=m type=email name=mail required>
+<p><label>Comment <textarea name=comment></textarea></label>
+<p><label><input type=checkbox name=terms> I accept the <a href="#terms">terms</a></label>
+<p>Size: <label><input type=radio name=size value=s checked>Small</label> <label><input type=radio name=size value=l>Large</label>
+<p><label>Country <select name=country onchange="if(value=='al')alert('chosen')"><option>Germany<option>Singapore<option disabled>Atlantis<option value=al>Alertia</select></label>
+<p><label>Day <input type=date name=day></label>
+<p><label>Password <input type=password name=pw></label>
+<p><label>Colour <input type=color name=c></label> <input readonly value="fixed" aria-label="Code">
+<p><button type=button disabled>Unavailable</button> <button>Send order</button></form><p id=out></p>

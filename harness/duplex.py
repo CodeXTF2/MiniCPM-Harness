@@ -1,0 +1,175 @@
+"""The model's live (full duplex) mode: one beat after another, each with the current screen. See harness/bench for how it compares with turns."""
+import asyncio, base64, io, json, time
+import websockets
+from PIL import Image
+from .server import EngineError, Server
+
+SILENCE = base64.b64encode(bytes(64000)).decode()                    # one second, 16 kHz float
+
+
+class Live:
+    """One live session with a Server. beat() sends a screen and yields what the model did in that beat."""
+    PATIENCE = 60                                                    # seconds without a word from the server
+
+    def __init__(self, server): self.e, self.n, self.used = server, 0, 0
+
+    async def open(self, system, tools, budget=45, greedy=False):
+        self.ws = await websockets.connect('ws' + self.e.url.removeprefix('http') + '/backend', max_size=2**26, proxy=None, additional_headers=self.e.headers)
+        await self.send({'type': 'session.init', 'payload': {
+            'protocol_version': '5', 'input_mode': 'omni', 'mode': 'full_duplex', 'fc_duplex': True, 'generate_audio': False, 'use_tts': False,
+            'system': {'segments': [{'kind': 'text', 'text': system}], 'tools': tools},
+            'config': {'decoding_policy': 'constrained_decoding', 'decode_mode': 'greedy' if greedy else 'sampling', 'unit_policy': {'non_spoken_budgets_while_listening': [budget], 'non_spoken_budgets_while_speaking': [budget]}}}})
+        while (m := await self.get())['type'] != 'session.created': pass
+        return m
+
+    async def send(self, m): await self.ws.send(json.dumps(m))
+
+    async def get(self):
+        m = json.loads(await asyncio.wait_for(self.ws.recv(), self.PATIENCE))
+        if m['type'] in ('session.closed', 'error'): raise EngineError(f'live session ended: {json.dumps(m)[:300]}')
+        return m
+
+    async def say(self, text): await self.send({'type': 'standalone_event', 'content': text, 'event_id': f'typed-{self.n}'})
+    async def result(self, call_id, text): await self.send({'type': 'tool_result', 'tool_call_id': call_id, 'content': text})
+
+    async def beat(self, picture, require=0, single=True):
+        self.n += 1
+        await self.send({'type': 'input.append', 'input': {'input_id': f'u{self.n}', 'audio_base64': SILENCE, 'sample_rate': 16000, 'video_frames': [picture], 'hints': {'require_action': require, 'single_call': single}}})
+        while True:
+            m = await self.get()
+            self.used = (m.get('metrics') or m).get('kv_cache_length') or self.used
+            yield m
+            if m['type'] == 'response.unit.committed': return
+
+    async def close(self):
+        await self.ws.close()
+
+
+async def ask(engine, prompt, schema, picture=None, budget=700, thinking=True):
+    """One question with a structured answer, in a short session of its own."""
+    s = Live(engine)
+    await s.open(f'Read the message, look at the picture if it matters, {"think briefly, " if thinking else ""}then call answer once.', [{'type': 'function', 'function': {'name': 'answer', 'description': 'Gives your answer.', 'parameters': schema}}], budget)
+    try:
+        await s.say(prompt)
+        for i in range(3):
+            async for m in s.beat(picture or BLANK, 1 if thinking and i < 2 else 2):
+                if m['type'] == 'response.tool_call.done' and isinstance((m.get('call') or {}).get('arguments'), dict):
+                    return m['call']['arguments']
+    finally:
+        await s.close()
+
+
+def _blank():
+    b = io.BytesIO(); Image.new('RGB', (448, 448), 'white').save(b, 'JPEG')
+    return base64.b64encode(b.getvalue()).decode()
+
+
+BLANK = _blank()
+
+
+ROLL_AT = 0.6                                                        # share of the context after which a fresh session takes over
+RULES = """
+
+This is a live session. Every beat shows the current screen, and in every beat you do the one next action. You see what it did before the next beat.
+"""
+THINK = 'Before each action think in one short sentence: what does the screen show, and is "Finished when" reached? If it is, call done and do nothing more.'
+NO_THINK = 'Act at once. If the screen shows that "Finished when" is reached, the action is done.'
+
+
+class LiveEngine:
+    """Same use as engine.Engine, but the actions come out of one running live session."""
+    live = True
+    thinking = True                                                  # False: it acts at once in every beat (--no-think, /think off)
+    def __init__(self, url=None, key=None, args=(), env=None):
+        self.server, self.context = Server('live', url, key, args, env), 32768
+        self.session = self.call = self.shown = self.setup = None
+        self.last, self.beats, self.opened = {}, 0, 0
+
+    @property
+    def used(self): return self.session.used if self.session else 0
+
+    async def ensure(self, status=lambda s: None):
+        if not self.server.alive:
+            await self.server.ensure(status)
+            await self._warm(status)
+
+    async def _warm(self, status):
+        """The server loads the model for the first session. Done here, so that the first action does not wait for it."""
+        status('loading the live model')
+        s = Live(self.server)
+        s.PATIENCE = Server.LOAD
+        try:
+            await s.open('Wait.', [])
+            await s.close()
+            await asyncio.sleep(0.2)
+        except websockets.InvalidStatus as e:
+            self.server.ready = False
+            raise EngineError('the model server wants a key: --api-key KEY or HARNESS_API_KEY' if e.response.status_code == 401 else f'the live server refused the connection ({e.response.status_code})')
+        except (OSError, asyncio.TimeoutError, websockets.WebSocketException, EngineError) as e:
+            self.server.ready = False
+            raise EngineError(f'the live server did not open a session: {e!r}')
+
+    async def stop(self):
+        await self.end()
+        await self.server.stop()
+
+    async def end(self):
+        """Ends the live session. The next act() opens a fresh one from the saved state."""
+        s, self.session, self.call, self.shown = self.session, None, None, None
+        if s:
+            await s.close()
+            await asyncio.sleep(0.2)                                 # the engine frees the session after the socket
+
+    async def act(self, opening, tools, screen, picture, result=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
+        """The next action. opening() gives the system text for a new session: the task and everything known so far."""
+        setup = (tools, self.thinking)                               # a session keeps what it was opened with
+        if self.session and (self.used > self.context * ROLL_AT or setup != self.setup):
+            await self.end()
+        if not self.session:
+            s = Live(self.server)
+            await s.open(opening() + RULES + (THINK if self.thinking else NO_THINK), tools, budget=160)       # room for a whole action in one beat; the beat ends with the action
+            self.session, self.setup, result = s, setup, None
+            self.opened += 1
+        s, t0 = self.session, time.time()
+        text = ('CURRENT SCREEN\n' + screen) if screen != self.shown else 'The text on the screen is the same as before.'
+        self.shown = screen
+        if attention:
+            text += '\n\nATTENTION\n' + attention
+        if goal:
+            text += '\n\n' + goal
+        if self.call:                                                # every call gets its result, together with the new screen
+            await s.result(self.call, (result or 'ok') + '\n' + text)
+            self.call = None
+        else:
+            await s.say(((result + '\n') if result else '') + text)
+        out = {'think': '', 'text': '', 'calls': [], 'finish': None}
+        try:
+            for i in range(24):
+                async for m in s.beat(picture or BLANK, 1 if self.thinking and i < (14 if think else 1) else 2):
+                    if m['type'] == 'response.think.delta':
+                        t = ''.join(x.get('text', '') for x in m['steps']); out['think'] += t
+                        on_think and on_think(t)
+                    elif m['type'] == 'response.tool_call.done':
+                        c = m.get('call') or {}
+                        self.call = m['tool_call_id']
+                        out['calls'].append({'id': self.call, 'name': c.get('name', ''), 'args': c.get('arguments') if isinstance(c.get('arguments'), dict) else None})
+                self.beats += 1
+                if out['calls'] or waiting():
+                    break
+        except BaseException:                                        # cut off in the middle of a beat: this session cannot go on
+            await asyncio.shield(self.end())
+            raise
+        self.last = {'beat_s': round(time.time() - t0, 2), 'beats': i + 1}
+        return out
+
+    async def ask_json(self, prompt, schema, image=None, think=500, **kw):
+        await self.end()
+        try:
+            return await ask(self.server, prompt, schema, image, max(200, think), self.thinking)
+        finally:
+            await asyncio.sleep(0.2)
+
+    async def chat(self, messages, **kw):
+        """Plain text, used for summaries."""
+        r = await self.ask_json('\n\n'.join(m['content'] for m in messages), {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}, think=900)
+        return {'think': '', 'text': (r or {}).get('text', ''), 'calls': []}

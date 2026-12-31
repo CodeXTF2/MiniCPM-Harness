@@ -1,0 +1,1 @@
+<!doctype html><title>Busy</title><button onclick="fetch('late?ms=900').then(r=>r.text()).then(t=>out.textContent=t)">Load</button><p id=out></p><p id=t></p><script>if(location.search)setInterval(()=>t.textContent=Math.random(),20)</script>

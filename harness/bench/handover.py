@@ -1,0 +1,42 @@
+"""python -m harness.bench.handover   The real agent loop in live mode on a drawn game: many session handovers, an order in the middle, an exact end."""
+import asyncio, base64, io, json, shutil, time
+from PIL import Image
+from .. import duplex
+from ..agent import Agent
+from ..server import DATA
+from .worlds import Game
+
+
+class Screen:
+    kind, dialog, quick = 'browser', None, True
+    def __init__(self): self.g = Game(3)
+    async def start(self): pass
+    async def close(self): pass
+    async def rest(self): pass
+    def take_events(self): return []
+    async def look(self):
+        b = self.g.picture(); im = Image.open(io.BytesIO(base64.b64decode(b))).convert('L').resize((64, 40))
+        return {'head': 'BROWSER: "2048" http://game/', 'text': self.g.text(), 'url': 'http://game/', 'visual': True, 'b64': b, 'thumb': im}
+    async def press(self, keys):
+        dead = [k for k in keys if 'othing' in self.g.do('press_key', {'key': k})]
+        return 'pressed ' + ', '.join(keys), dead
+
+
+async def main():
+    duplex.ROLL_AT = 0.22                                            # far earlier than in real use, to get several handovers in a minute
+    root = DATA / 'bench/handover'
+    s, e, seen = Screen(), duplex.LiveEngine(), []
+    a = Agent(e, lambda k, **d: seen.append((k, d)), browser=s, desktop=s, root=root)
+    await e.ensure(); t0, at, peak = time.time(), None, 0
+    a.say('The 2048 game is already open. Make exactly 40 moves that change the board, then stop.')
+    while a.busy and time.time() - t0 < 85:
+        await asyncio.sleep(0.05); peak = max(peak, e.used)
+        if at is None and s.g.moves >= 20: at = len(s.g.keys); told = time.time(); a.say('From now on only use left and down, unless neither of them moves anything.')
+    k = s.g.keys[at:] if at else []
+    print(json.dumps({'status': a.status, 'moves': s.g.moves, 'wasted': s.g.wasted, 'score': s.g.score, 'secs': round(time.time() - t0, 1), 'sessions': e.opened, 'peak_tokens': peak, 'beats': e.beats,
+                      'after_order': ' '.join(k), 'errors': [d for x, d in seen if x == 'error']}))
+    print('answer:', [d for x, d in seen if x == 'answer'])
+    if a.busy: a.stop(); await asyncio.sleep(1)
+    await a.close()
+
+if __name__ == '__main__': asyncio.run(main())

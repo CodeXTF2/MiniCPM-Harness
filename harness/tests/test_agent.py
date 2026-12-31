@@ -1,0 +1,298 @@
+"""The loop itself, with a scripted model and a pretend screen."""
+import asyncio, json
+import pytest
+from PIL import Image
+from harness import agent as A
+from harness.browser import ToolError
+
+pytestmark = pytest.mark.asyncio
+
+
+class Engine:
+    """Plays a list of tool calls. A function in the list gets the messages and returns the call."""
+    proc = None
+    def __init__(self, calls, plan=None):
+        self.calls, self.plan, self.used, self.seen, self.prompts = list(calls), plan, 1000, [], []
+    async def ensure(self, status): pass
+    async def stop(self): pass
+    async def chat(self, messages, tools=None, **kw):
+        await asyncio.sleep(0)
+        if not tools:
+            return {'think': '', 'text': 'SUMMARY', 'calls': []}
+        self.seen.append(messages)
+        c = self.calls.pop(0) if self.calls else ('wait', {'seconds': 1})
+        c = c(messages) if callable(c) else c
+        return {'think': 'hm', 'text': '', 'calls': [{'id': 'x', 'name': c[0], 'args': {'why': 'test', **c[1]}}] if c else []}
+    async def ask_json(self, prompt, schema, **kw):
+        self.prompts.append(prompt)
+        if 'kind' in schema['properties']: return self.plan or {'kind': 'task', 'reply': '', 'done_when': 'all is done', 'steps': ['one', 'two']}
+        return {'problem': 'p', 'new_approach': 'other way', 'steps': ['new step']}
+
+
+class Screen:
+    kind, dialog = 'browser', None
+    def __init__(self): self.n, self.moves, self.label, self.done, self.frozen = 0, True, 'button "Next"', [], False
+    quick = False
+    async def start(self): pass
+    async def close(self): pass
+    async def look(self):
+        return {'head': 'BROWSER: "p" http://x/', 'text': f'screen {self.n}', 'url': 'http://x/', 'visual': False, 'b64': None, 'thumb': Image.new('L', (64, 40), 0)}
+    def take_events(self): return []
+    async def find(self, id): return {'label': self.label, 'kind': 'button', 'type': '', 'editable': False}
+    async def click(self, id, *a): self.done.append(id); self.n += self.moves; return f'clicked {self.label}'
+    async def press(self, keys): self.done.append(keys); self.n += self.moves; return 'pressed ' + ', '.join(keys), [] if self.moves else keys
+    async def open_url(self, url): self.done.append(url); return 'opened ' + url
+    async def read(self): return '\n'.join(f'line {i} about cats' if i == 700 else f'line {i}' for i in range(2000))
+
+
+class Desk(Screen):
+    kind, real = 'desktop', False
+    async def rest(self): pass
+    async def open_app(self, name): self.done.append(name); return 'opened ' + name
+
+
+def make(tmp_path, calls, **kw):
+    log = []
+    a = A.Agent(Engine(calls, **kw), lambda k, **d: log.append((k, d)), browser=Screen(), desktop=Desk(), root=tmp_path)
+    return a, log
+
+
+async def go(a, text, timeout=5):
+    a.say(text)
+    await asyncio.wait_for(asyncio.shield(a.task), timeout)
+
+
+async def test_done_is_final(tmp_path):
+    a, log = make(tmp_path, [('click', {'id': 1}), ('done', {'evidence': 'it says so', 'result': 'all'}), ('click', {'id': 2})])
+    await go(a, 'do it')
+    assert a.status == 'done' and a.browser.done == [1] and [d['text'] for k, d in log if k == 'answer'] == ['all']
+    assert len(a.engine.prompts) == 1                                # the plan; nobody else is asked whether it is finished
+    assert 'Finished when: all is done' in a.engine.seen[1][-1]['content'][0]['text']
+
+
+async def test_an_old_summary_is_marked_as_old(tmp_path):
+    a, log = make(tmp_path, [('done', {'result': 'x'})])
+    a.engine.calls.insert(0, lambda m: setattr(a, 'digest', 'no 64 tile was ever seen') or ('click', {'id': 1}))
+    await go(a, 'do it')
+    assert 'the screen is right' in str(a.engine.seen[1])
+
+
+async def test_done_is_always_there_whatever_the_plan_says(tmp_path):
+    a, log = make(tmp_path, [('click', {'id': 1}), ('step_done', {'step': 1, 'result': 'ok'}), ('done', {'result': 'fin'})], plan={'kind': 'task', 'reply': '', 'done_when': 'the user says stop', 'steps': ['play']})
+    await go(a, 'play until you reach 64')                           # the plan got the end wrong; the model saw that it is finished
+    assert a.status == 'done' and [d['text'] for k, d in log if k == 'answer'] == ['fin']
+    assert 'Finished when: the user says stop' in a.history[-1]['result']
+
+
+async def test_task_without_an_end_runs_until_stop(tmp_path):
+    plan = {'kind': 'task', 'reply': '', 'done_when': 'the user says stop', 'steps': ['play']}
+    a, log = make(tmp_path, [('press_keys', {'keys': ['up']})] * 400, plan=plan)
+    a.say('play until I say stop')
+    while a.step < 60: await asyncio.sleep(0.005)
+    a.say('stop')
+    await asyncio.wait_for(a.task, 1)
+    assert a.status == 'stopped' and len(a.browser.done) >= 59
+    n = len(a.browser.done)
+    a.say('continue')
+    while len(a.browser.done) < n + 5: await asyncio.sleep(0.005)
+    a.stop()
+    await a.task
+
+
+async def test_useless_action_is_blocked_then_new_plan(tmp_path):
+    a, log = make(tmp_path, [('click', {'id': 1})] * 7 + [('done', {'result': 'ok'})])
+    a.browser.moves = False
+    await go(a, 'do it')
+    assert a.browser.done == [1, 1, 1]                               # twice, then blocked; one fresh try after the new plan
+    assert any('BLOCKED' in d['text'] for k, d in log if k == 'result') and any(k == 'rethink' for k, d in log)
+    assert any(s['text'] == 'new step' for s in a.plan)
+
+
+async def test_asks_the_user_when_new_plans_do_not_help(tmp_path):
+    a, log = make(tmp_path, [('click', {'id': 1})] * 40)
+    a.browser.moves = False
+    a.say('do it')
+    while not a.asking: await asyncio.sleep(0.005)
+    assert any(k == 'ask' for k, d in log)
+    a.say('try the menu')
+    await asyncio.sleep(0.02)
+    assert 'try the menu' in a.extra
+    a.stop()
+    await a.task
+
+
+async def test_message_during_work_reaches_the_model(tmp_path):
+    a, log = make(tmp_path, [('click', {'id': 1})] * 30)
+    a.say('do it')
+    while a.step < 3: await asyncio.sleep(0.002)
+    a.say('use the blue one')
+    n = len(a.engine.seen)
+    while len(a.engine.seen) < n + 2: await asyncio.sleep(0.002)
+    assert 'use the blue one' in str(a.engine.seen[-1]) and a.busy
+    a.stop()
+    await a.task
+
+
+async def test_message_at_the_moment_of_done_is_not_lost(tmp_path):
+    a, log = make(tmp_path, [lambda m: a.say('one more thing') or ('done', {'result': 'x'}), ('click', {'id': 5}), ('done', {'result': 'y'})])
+    await go(a, 'do it')
+    assert a.browser.done == [5] and a.extra == ['one more thing'] and [d['text'] for k, d in log if k == 'answer'] == ['y']
+
+
+@pytest.mark.parametrize('request_text,answer,clicked', [('look at the page', 'no', []), ('look at the page', 'yes', [1]), ('delete my old draft', None, [1])])
+async def test_confirms_what_was_not_asked_for(tmp_path, request_text, answer, clicked):
+    a, log = make(tmp_path, [('click', {'id': 1}), ('done', {'result': 'ok'})])
+    a.browser.label = 'button "Delete"'
+    a.say(request_text)
+    if answer:
+        while not a.asking: await asyncio.sleep(0.002)
+        assert a.browser.done == []
+        a.say(answer)
+    await a.task
+    assert a.browser.done == clicked
+
+
+async def test_private_apps_need_a_yes(tmp_path):
+    a, log = make(tmp_path, [('open_app', {'name': 'WhatsApp'}), ('done', {'result': 'ok'})])
+    a.say('tidy up')
+    while not a.asking: await asyncio.sleep(0.002)
+    a.say('no')
+    await a.task
+    assert a.desktop.done == []
+
+
+async def test_long_history_is_summarised_and_notes_stay(tmp_path):
+    a, log = make(tmp_path, [('note', {'text': 'code 4711'})] + [('click', {'id': i}) for i in range(40)] + [('done', {'result': 'ok'})])
+    async def grow():
+        while a.busy:
+            a.engine.used = A.COMPACT_AT * A.CONTEXT + 1 if len(a.history) > 25 else 1000
+            await asyncio.sleep(0)
+    a.say('do it')
+    await asyncio.gather(a.task, grow())
+    assert a.digest == 'SUMMARY' and len(a.history) < 40 and 'code 4711' in str(a.engine.seen[-1]) and 'SUMMARY' in str(a.engine.seen[-1])
+
+
+async def test_saved_and_resumed(tmp_path):
+    a, _ = make(tmp_path, [('note', {'text': 'fact'}), ('step_done', {'step': 1, 'result': 'r'})] + [('click', {'id': 1})] * 30)
+    a.say('long job')
+    while a.step < 6: await asyncio.sleep(0.002)
+    a.stop()
+    await a.task
+    s = A.Agent.sessions(tmp_path)[0]
+    assert s['goal'] == 'long job' and s['status'] == 'stopped'
+    b, _ = make(tmp_path, [('done', {'result': 'fin'})])
+    await b.load(s['path'])
+    await go(b, 'continue')
+    assert b.status == 'done' and b.notes == ['fact'] and b.plan[0]['done'] and b.goal == 'long job' and 'fact' in str(b.engine.seen[0])
+
+
+async def test_invalid_replies_do_not_end_the_task(tmp_path):
+    a, _ = make(tmp_path, [None, ('no_such_tool', {}), ('click', {}), ('click', {'id': 1}), ('done', {'result': 'ok'})])
+    await go(a, 'do it')
+    assert a.status == 'done' and a.browser.done == [1]
+
+
+async def test_files_stay_in_the_work_folder(tmp_path):
+    a, _ = make(tmp_path, [])
+    for bad in ('../x.txt', 'C:/Windows/x.txt', '..\\..\\x', 'run.bat', ''):
+        with pytest.raises(ToolError): a.workspace_file(bad)
+    assert a.workspace_file('notes/a.txt').parent.name == 'notes'
+
+
+async def test_reading_long_pages(tmp_path):
+    a, _ = make(tmp_path, [])
+    assert 'line 700 about cats' in await a.do_read_page({'find': 'cats'})
+    assert 'part 2 of' in await a.do_read_page({'part': 2})
+
+
+async def test_chat_needs_no_actions(tmp_path):
+    a, log = make(tmp_path, [], plan={'kind': 'chat', 'reply': 'Hello!', 'done_when': '', 'steps': []})
+    await go(a, 'hi')
+    assert a.status == 'chat' and a.engine.seen == [] and ('answer', {'text': 'Hello!'}) in log
+
+
+async def test_blocked_command_windows():
+    from harness.desktop import Desktop
+    for name in ('cmd', 'Windows PowerShell', 'Terminal', 'Registry Editor'):
+        with pytest.raises(ToolError): await Desktop(dry=True).open_app(name)
+
+
+# ── live mode ──
+class LiveFake(Engine):
+    """The live engine: act() instead of chat()."""
+    live, context = True, 32768
+    def __init__(self, calls, **kw): super().__init__(calls, **kw); self.acts, self.ended, self.fail = [], 0, 0
+    async def end(self): self.ended += 1
+    async def act(self, opening, tools, screen, picture, result=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
+        await asyncio.sleep(0)
+        if self.fail: self.fail -= 1; raise A.EngineError('gone')
+        self.acts.append({'opening': opening(), 'result': result, 'attention': attention, 'think': think, 'goal': goal})
+        c = self.calls.pop(0) if self.calls else None
+        if callable(c): c = c()
+        return {'think': '', 'text': '', 'calls': [{'id': 'x', 'name': c[0], 'args': {'why': 't', **c[1]}}] if c else []}
+
+
+def live(tmp_path, calls, **kw):
+    log = []
+    return A.Agent(LiveFake(calls, **kw), lambda k, **d: log.append((k, d)), browser=Screen(), desktop=Desk(), root=tmp_path), log
+
+
+async def test_live_acts_until_done_then_nothing(tmp_path):
+    a, log = live(tmp_path, [('click', {'id': 1}), ('press_keys', {'keys': ['up']}), ('done', {'result': 'ok'}), ('click', {'id': 9})])
+    await go(a, 'do it')
+    assert a.status == 'done' and a.browser.done == [1, ['up']]      # the call after `done` is never made
+    assert 'clicked' in a.engine.acts[1]['result'] and 'TASK: do it' in a.engine.acts[0]['opening']
+
+
+async def test_live_hears_the_user_and_survives_an_engine_error(tmp_path):
+    def speak(): a.inbox.append('only left'); return ('click', {'id': 1})
+    a, log = live(tmp_path, [speak, ('done', {'result': 'ok'})])
+    a.engine.fail = 1
+    await go(a, 'play')
+    assert a.status == 'done' and a.engine.ended == 1
+    assert 'only left' in a.engine.acts[1]['attention']
+
+
+async def test_live_thinks_only_when_stuck(tmp_path):
+    a, log = live(tmp_path, [('click', {'id': 1}), ('click', {'id': 1}), ('done', {'result': 'ok'})])
+    a.browser.moves = False
+    await go(a, 'x')
+    assert [x['think'] for x in a.engine.acts] == [False, True, True]     # long thinking; a short thought is always possible
+    assert all('Finished when: all is done' in x['goal'] for x in a.engine.acts)
+
+
+async def test_no_thinking_reaches_the_live_model(monkeypatch):
+    """Off means that no beat allows a thought, and that a running session is opened again with the other instruction."""
+    from harness import duplex as D
+    beats, opened = [], []
+    class Session:
+        used = 0
+        def __init__(self, server): pass
+        async def open(self, system, tools, budget=0): opened.append(system)
+        async def say(self, text): pass
+        async def result(self, call, text): pass
+        async def close(self): pass
+        async def beat(self, picture, require):
+            beats.append(require)
+            if require == 2 or len(beats) > 50: yield {'type': 'response.tool_call.done', 'tool_call_id': 'c', 'call': {'name': 'wait', 'arguments': {'complete': True}}}
+    monkeypatch.setattr(D, 'Live', Session)
+    e = D.LiveEngine()
+    async def act(**kw): beats.clear(); await e.act(lambda: 'TASK', [], 'screen', None, **kw); return list(beats)
+    assert await act() == [1, 2] and await act(think=True) == [1] * 14 + [2] and len(opened) == 1
+    e.thinking = False
+    assert await act() == [2] and await act(think=True) == [2] and len(opened) == 2
+    assert 'think' in opened[0] and 'think' not in opened[1].lower()
+    beats.clear(); await e.ask_json('q', {}); assert beats == [2]
+
+
+async def test_no_thinking_reaches_the_turn_model():
+    from harness.engine import Engine as Real
+    sent = []
+    class Http:
+        def stream(self, method, url, json, headers): sent.append(json); raise A.EngineError('enough')
+    e = Real('http://127.0.0.1:1'); e.http = Http()
+    for on in (True, False):
+        e.thinking = on
+        with pytest.raises(A.EngineError): await e.chat([], think=500)
+    assert sent[0]['chat_template_kwargs'] == {'enable_thinking': True} and sent[0]['thinking_budget_tokens'] == 500
+    assert sent[1]['chat_template_kwargs'] == {'enable_thinking': False} and 'thinking_budget_tokens' not in sent[1]

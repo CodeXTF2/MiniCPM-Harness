@@ -1,0 +1,17 @@
+<!doctype html><title>Widgets</title><style>.sw input{position:absolute;opacity:0;width:0;height:0}.sw{cursor:pointer}</style>
+<my-box></my-box><div id=ed contenteditable aria-label="Editor" style="border:1px solid;min-height:30px"><p>old text</p></div>
+<div role=combobox aria-expanded=false tabindex=0 id=dd onclick="list.hidden=!list.hidden;setAttribute('aria-expanded',!list.hidden)">Pick a fruit</div>
+<div id=list hidden><div role=option onclick="pick(this)">Apple</div><div role=option onclick="pick(this)">Pear</div></div>
+<div onclick="out.textContent='div clicked'">Plain div</div><div id=p style="cursor:pointer">Pointer <b>div</b></div>
+<label class=sw><input type=checkbox id=h> Dark mode</label><button class="icon-close x1"><svg width=16 height=16></svg></button>
+<p><input id=react aria-label="Controlled"><span id=state></span><p><button id=searcher>Search the docs</button><input id=real aria-label="Real search" hidden><p id=out></p>
+<script>
+customElements.define('my-box',class extends HTMLElement{connectedCallback(){const s=this.attachShadow({mode:'open'});s.innerHTML='<p>Shadow words</p><button>Shadow button</button><input aria-label="Shadow field">';s.querySelector('button').onclick=()=>out.textContent='shadow clicked'}});
+function pick(o){dd.textContent=o.textContent;list.hidden=true}
+p.addEventListener('click',()=>out.textContent='pointer clicked');
+searcher.onclick=()=>{real.hidden=false;real.focus()};
+// like React: the setter of the element is replaced, and an input event counts only when the real value differs from the tracked one
+const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');let tracked='',st='';
+Object.defineProperty(react,'value',{configurable:true,get(){return d.get.call(this)},set(v){tracked=''+v;d.set.call(this,v)}});
+react.addEventListener('input',()=>{const v=d.get.call(react);if(v===tracked)return;tracked=v;st=v;state.textContent='state='+st;react.value=st});
+</script>

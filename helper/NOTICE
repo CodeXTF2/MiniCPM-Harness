@@ -1,0 +1,5 @@
+CuaHelper.cs is a Windows port, written in C#, of the helper "desktop/cua-helper" of CPM-o Desktop
+(https://github.com/OpenBMB/CPM-o-Desktop), Copyright 2026 Beijing ModelBest Technology Co., Ltd.,
+licensed under the Apache License 2.0 (see LICENSE in this folder). It speaks the same protocol.
+Changes: new implementation for Windows (UI Automation, SendInput); Background.cs adds work in windows
+that are not in front.

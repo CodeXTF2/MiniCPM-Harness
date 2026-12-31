@@ -1,0 +1,9 @@
+httpx>=0.29
+websockets>=17
+pillow>=13
+textual>=8.2
+markdown-it-py>=4
+linkify-it-py>=2.2
+# tests
+pytest>=9
+pytest-asyncio>=1.5

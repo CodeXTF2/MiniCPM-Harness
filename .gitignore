@@ -1,0 +1,10 @@
+# weights
+/models
+# sessions, sign-ins of the agent's browser, logs, measurements: private
+/harness-data
+# built with helper/build.ps1
+/helper/bin
+.venv/
+__pycache__/
+.pytest_cache/
+*.log

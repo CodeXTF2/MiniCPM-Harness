@@ -1,0 +1,11 @@
+<!doctype html><title>Slide</title>
+<style>#b{position:relative;width:420px;height:420px;background:#bba}#t{position:absolute;width:100px;height:100px;background:#e63;transition:transform .25s ease}</style>
+<h1>Slide</h1><div id=b><div id=t></div></div>
+<script>
+let x = 0, y = 0; window.effective = 0;
+addEventListener('keydown', e => {
+  const [ox, oy] = [x, y];
+  if (e.key == 'ArrowRight') x = 3; if (e.key == 'ArrowLeft') x = 0; if (e.key == 'ArrowDown') y = 3; if (e.key == 'ArrowUp') y = 0;
+  if (x != ox || y != oy) { effective++; t.style.transform = `translate(${x * 106}px,${y * 106}px)`; }
+});
+</script>

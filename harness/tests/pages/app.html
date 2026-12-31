@@ -1,0 +1,3 @@
+<!doctype html><title>App</title><style>body{margin:0;height:100vh;overflow:hidden;display:flex}nav{width:200px}main{flex:1;overflow:auto}</style><nav><a href="#a">Inbox</a></nav><main id=m></main><script>
+let n=0;function add(){for(let i=0;i<30;i++)m.insertAdjacentHTML('beforeend',`<p style="height:40px">Post ${++n}</p>`)}add();let busy=false;
+m.onscroll=async()=>{if(busy||m.scrollTop+m.clientHeight<m.scrollHeight-50)return;busy=true;await fetch('late?ms=900');add();busy=false}</script>

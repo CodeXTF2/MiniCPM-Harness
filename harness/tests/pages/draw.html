@@ -1,0 +1,5 @@
+<!doctype html><title>Draw</title><canvas id=c width=600 height=300 style="border:1px solid #888"></canvas><p id=n>strokes 0</p>
+<script>let on = false, k = 0, g = c.getContext('2d'); window.strokes = [];
+c.onpointerdown = e => { on = true; strokes.push([[e.offsetX, e.offsetY]]); g.beginPath(); g.moveTo(e.offsetX, e.offsetY); };
+c.onpointermove = e => { if (on && e.buttons) { strokes.at(-1).push([e.offsetX, e.offsetY]); g.lineTo(e.offsetX, e.offsetY); g.stroke(); } };
+onpointerup = () => { if (on) { on = false; n.textContent = 'strokes ' + ++k; } };</script>

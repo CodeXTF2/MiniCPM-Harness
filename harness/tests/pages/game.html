@@ -1,0 +1,11 @@
+<!doctype html><title>Game</title><style>body{margin:0}#b{display:grid;grid-template-columns:repeat(4,90px);width:360px}#b div{height:88px;border:1px solid;font-size:40px;text-align:center}
+#ad{position:absolute;left:700px;top:50px;width:300px;height:200px;overflow:hidden;background:#eee}#s{position:absolute;width:60px;height:60px;background:red;animation:go 1.3s linear infinite}@keyframes go{to{transform:translateX(240px)}}</style>
+<div id=b></div><canvas id=c width=360 height=360 tabindex=0 hidden></canvas><script>
+// one line slides to a wall; a move that changes nothing has no effect, like in 2048
+const q=new URLSearchParams(location.search);let g=Array(16).fill(0);g[5]=2;g[6]=4;
+const at=(r,k,d)=>d=='L'?r*4+k:d=='R'?r*4+3-k:d=='U'?k*4+r:(3-k)*4+r;
+function draw(){if(q.has('canvas')){const x=c.getContext('2d');x.fillStyle='#ccc';x.fillRect(0,0,360,360);x.font='40px sans-serif';g.forEach((v,i)=>{if(!v)return;const X=i%4*90,Y=(i>>2)*90;x.fillStyle='#fa0';x.fillRect(X+4,Y+4,82,82);x.fillStyle='#000';x.fillText(v,X+32,Y+58)})}else b.innerHTML=g.map(v=>`<div style="background:${v?'#fa0':'#ccc'}">${v||''}</div>`).join('')}
+onkeydown=e=>{const d={ArrowLeft:'L',ArrowRight:'R',ArrowUp:'U',ArrowDown:'D'}[e.key];if(!d)return;const o=g.join();for(let r=0;r<4;r++){const l=[0,1,2,3].map(k=>g[at(r,k,d)]).filter(Boolean);[0,1,2,3].forEach(k=>g[at(r,k,d)]=l[k]||0)}if(g.join()!=o)draw()};
+if(q.has('canvas')){c.hidden=false;b.remove()}draw();
+if(q.has('ad')){document.body.insertAdjacentHTML('beforeend','<div id=ad><div id=s></div><p id=w style="margin-top:90px"></p><canvas id=k width=300 height=60></canvas></div>');let n=0;setInterval(()=>w.textContent='Offer '+['ends soon','now','today'][++n%3]+' '+n,250);const x=k.getContext('2d');setInterval(()=>{x.fillStyle=`hsl(${n*70},90%,50%)`;x.fillRect(0,0,300,60)},200)}
+</script>
