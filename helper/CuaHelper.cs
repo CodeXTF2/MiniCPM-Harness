@@ -158,7 +158,8 @@ static partial class Program
             if (code >= 0 && (Marshal.ReadInt32(l, 12) & 1) == 0)
             {
                 Interlocked.Exchange(ref userAt, Clock.ElapsedMilliseconds);
-                int m1 = (int)w; if (m1 == 0x201 || m1 == 0x204 || m1 == 0x207) { wantWindow = Bg.At(Marshal.ReadInt32(l, 0), Marshal.ReadInt32(l, 4)); wantKey = false; Interlocked.Exchange(ref wantAt, Clock.ElapsedMilliseconds); }
+                int m1 = (int)w; if (m1 == 0x201 || m1 == 0x204 || m1 == 0x207) Own.Holding = true; else if (m1 == 0x202 || m1 == 0x205 || m1 == 0x208) Own.Holding = false;
+                if (m1 == 0x201 || m1 == 0x204 || m1 == 0x207) { wantWindow = Bg.At(Marshal.ReadInt32(l, 0), Marshal.ReadInt32(l, 4)); wantKey = false; Interlocked.Exchange(ref wantAt, Clock.ElapsedMilliseconds); }
             }
             return Native.CallNextHookEx(IntPtr.Zero, code, w, l);
         };
@@ -221,7 +222,7 @@ static partial class Program
             case "bg.shot": return Bg.Shot(r);
             case "user.idle":
                 var front = Own.Target();
-                return D("ms", Clock.ElapsedMilliseconds - Interlocked.Read(ref userAt), "pid", HostPid(Pid(front)), "window", front.ToInt64(), "title", Title(front), "diverted", Bg.Diverted);
+                return D("ms", Clock.ElapsedMilliseconds - Interlocked.Read(ref userAt), "hands_ms", Own.HandsMs(), "pid", HostPid(Pid(front)), "window", front.ToInt64(), "title", Title(front), "diverted", Bg.Diverted);
             case "window.front":
                 var want = new IntPtr((long)r.ReqNum("window"));
                 if (!Native.IsWindowVisible(want)) throw new CuaError("window_gone", "the window was closed");
@@ -319,6 +320,9 @@ static partial class Program
         static readonly HashSet<string> Terminals = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "WindowsTerminal", "cmd", "powershell", "pwsh", "conhost", "OpenConsole", "wezterm-gui", "alacritty", "mintty" };
         static long keyAt = -BUSY_MS, enterAt = -BUSY_MS, frontAt; static bool wasFront; static IntPtr lastOther;
 
+        public static volatile bool Holding;                         // the user holds a mouse button down: a drag, a selection
+        /** Time since the user last did something that a change of focus could disturb. Moving the mouse is not that. */
+        public static long HandsMs() { return Holding ? 0 : Clock.ElapsedMilliseconds - Math.Max(Interlocked.Read(ref keyAt), Interlocked.Read(ref enterAt)); }
         public static void PhysicalKey(bool enter) { Interlocked.Exchange(ref enter ? ref enterAt : ref keyAt, Clock.ElapsedMilliseconds); }
         static readonly string OwnTitle = Environment.GetEnvironmentVariable("CUA_OWN_TITLE"); // the terminal chat of the harness
         static bool Is(IntPtr h) { if (h == IntPtr.Zero) return false; var t = Title(h); return t.EndsWith(PAGE_TITLE, StringComparison.Ordinal) || !string.IsNullOrEmpty(OwnTitle) && t.Contains(OwnTitle); }

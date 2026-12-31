@@ -14,7 +14,7 @@ TITLE = 'MiniCPM Agent'
 ROLES = {'AXButton': 'button', 'AXMenuButton': 'button', 'AXTextField': 'input', 'AXTextArea': 'textarea', 'AXLink': 'link', 'AXCheckBox': 'checkbox', 'AXRadioButton': 'radio', 'AXComboBox': 'select',
          'AXSlider': 'slider', 'AXIncrementor': 'number', 'AXMenuItem': 'menuitem', 'AXTab': 'tab', 'AXRow': 'row', 'AXCell': 'cell', 'AXImage': 'image', 'AXStaticText': 'text', 'AXSecureTextField': 'password'}
 IDLE_MS = 2500
-PAUSE_MS = 700
+PAUSE_MS, PAUSE_MAX = 400, 1.0                                    # a gap between keys, and the longest wait for one in seconds
 LOOKS = {'user.idle', 'observe', 'screenshot', 'bg.active', 'bg.list', 'bg.shot', 'bg.ready', 'window.front'}      # change nothing in the app, so they can be asked again
 REFUSED = re.compile(r'\b(cmd|command prompt|powershell|pwsh|terminal|wsl|ubuntu|debian|registry editor|regedit|run|git bash|cygwin|computer management|group policy)\b', re.I)
 REFUSED_EXE = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', 'conhost.exe', 'openconsole.exe', 'regedit.exe', 'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe', 'mmc.exe'}
@@ -102,15 +102,11 @@ class Desktop:
         raise ToolError('the user kept using the computer; ask them when to continue')
 
     async def quiet(self, op, **args):
-        """An action in the background. Waits for a pause in the user's typing first, because an app may hold the focus for an instant."""
-        told, tries = False, 0
-        while not self.dry and (await self.raw('user.idle'))['ms'] < PAUSE_MS:
-            tries += 1
-            if tries == 20 and not told:
-                told = self.status('waiting for a pause in your typing') or True
-            if tries > 1500:                                         # after 5 minutes go on; stray keys are still sent to the right window
-                break
-            await asyncio.sleep(0.2)
+        """An action in the background. An app may hold the focus for an instant, so a gap in the user's typing or dragging is better.
+        It is not waited for long: keys pressed in that instant are sent to the user's window anyway (Bg.Divert)."""
+        end = asyncio.get_running_loop().time() + PAUSE_MAX
+        while not self.dry and (await self.raw('user.idle'))['hands_ms'] < PAUSE_MS and asyncio.get_running_loop().time() < end:
+            await asyncio.sleep(0.05)
         try:
             return await self.raw(op, **args)
         except ToolError as e:                                       # a message box closed in the meantime: go on in the app itself
