@@ -1,6 +1,8 @@
 # MiniCPM-Harness
 
-A terminal agent for Windows that drives a browser and desktop apps in the background, using MiniCPM-o 5.5 running locally.
+A minimal PoC terminal agent for Windows that drives a browser and desktop apps in the background, using MiniCPM-o 5.5 running locally.
+
+Idk if this is good as a daily driver but i built it to improve the long(er) horizon task following capabilities compared to the default harness that came with MiniCPM-o 5.5, as the default harness was terminating prematurely rather than solving multi step tasks to achieve its goal (I tested it on 2048 lol) 
 
 ## Setup
 
