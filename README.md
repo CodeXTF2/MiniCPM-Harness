@@ -34,7 +34,7 @@ With `--burst N` (or `HARNESS_BURST`) the model may send up to N actions at once
 
 Live mode sends `compressed` pictures by default, about 530 x 370 pixels. `--frames hd` (or `HARNESS_FRAMES`, or `/frames hd` while it runs) sends about 4 times the pixels, for games, drawings and apps where the text of the page is not enough. The text of a page is sent as text either way. A model server on another machine must be up to date and started with `agent-serve.py`; others ignore it.
 
-Type a request, or a correction while it works. Esc stops, `continue` resumes, `/help` lists the commands.
+Type a request, or a correction while it works. Esc stops, `continue` resumes, `/help` lists the commands. It can also look into and work in windows you already have open, for example "what does my Firefox window say?".
 
 ### Voice
 

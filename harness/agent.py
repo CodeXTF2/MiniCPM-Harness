@@ -44,8 +44,9 @@ TOOLS = [
     tool('answer_dialog', 'Answer an open message box of a web page', {'accept': B, 'text': S}, ['accept']),
     tool('read_page', 'Get the full text of the whole page, also the parts not on screen. Give find to get only the parts about something', {'find': S, 'part': {'type': 'integer', 'description': 'Which part of a long text, starting at 1'}}),
     tool('wait', 'Do nothing this turn, because something is still loading or running. It ends as soon as something changes. seconds: only to wait for a fixed time', {'seconds': {'type': 'integer', 'minimum': 1, 'maximum': 60}}),
-    tool('open_app', 'Open or switch to an installed Windows app by its name, such as Notepad. "Chrome" opens your own browser', {'name': S}, ['name']),
-    tool('list_windows', 'List the open app windows'),
+    tool('open_app', 'Open or switch to an installed Windows app by its name, such as Notepad. "Chrome" opens your own browser, not a window of the user', {'name': S}, ['name']),
+    tool('list_windows', 'List all windows that are open on this PC, with their numbers for use_window'),
+    tool('use_window', 'Look into a window that is already open and work in it, by its number from the list of open windows', {'number': I}, ['number']),
     tool('use_real_mouse', 'Only when an app ignored background clicks or typing: ask the user to lend you the real mouse and keyboard for this app'),
     tool('use_browser', 'Go back from a Windows app to your browser, if it is open'),
     tool('note', 'Save facts you will need later. Notes are always shown to you', {'text': S}, ['text']),
@@ -105,10 +106,14 @@ class Interrupted(Exception):
 class Nothing:
     """In front of the agent when a task starts: neither the browser nor an app. The model decides what the task needs and opens that."""
     kind, hurry = 'nothing', None
-    HOW = 'nothing is open. If the task needs a website: open_url, or open_app "Chrome" and then search_web. If it needs an installed app: open_app with its name'
+    HOW = 'you are not in any window yet. To see or use one that is already open: use_window with its number, list_windows shows them. If the task needs a website: open_url, or open_app "Chrome" and then search_web. If it needs an installed app: open_app with its name'
+
+    def __init__(self, windows=None):
+        self.windows = windows                                       # lists what is open on this PC
 
     async def look(self):
-        return {'head': self.HOW[0].upper() + self.HOW[1:] + '. Otherwise open nothing.', 'text': '', 'url': 'nothing', 'visual': False, 'b64': None, 'thumb': None}
+        rows = await self.windows() if self.windows else []
+        return {'head': self.HOW[0].upper() + self.HOW[1:] + '. Otherwise open nothing.', 'text': 'Open windows:\n' + '\n'.join(rows) if rows else '', 'url': 'nothing', 'visual': False, 'b64': None, 'thumb': None}
 
     async def none(self, *a, **k):
         raise ToolError(self.HOW)
@@ -134,7 +139,8 @@ class Agent:
         self.question = self.ear = self.ear_for = None               # the open question; who listens while no task runs, and for which question
         self.rules = rules or Rules()
         self.browser.never = self.desktop.never = self.rules.never
-        self.nothing = start or Nothing()
+        self.nothing = start or Nothing(self.windows)
+        self.numbers, self.open = {}, {}                             # window -> its number, for good; number -> window, as last listed
         self.past = []                                               # earlier requests in this chat: (request, result)
         self.reset('')
 
@@ -386,18 +392,35 @@ class Agent:
                 await self.engine.stop()
         raise EngineError(f'the model failed three times: {error}')
 
+    async def windows(self):
+        """A line for each window that is open on this PC, without the agent's own browser and without what is never used."""
+        try:
+            found = await self.desktop.windows()
+        except (ToolError, OSError):                                 # no helper: websites still work
+            found = []
+        own, self.open = self.browser.pid if self.browser.is_open else None, {}
+        for w in found[:30]:
+            if w['pid'] != own:
+                self.open[self.numbers.setdefault(w['window'], len(self.numbers) + 1)] = w
+        return [f'[{n}] {w["app"]}: "{short(w["title"], 80)}"' + (' (minimized)' if w['minimized'] else '') for n, w in self.open.items()]
+
     async def make_plan(self, text):
+        now = {'browser': 'The agent is in its own browser now.', 'desktop': 'The agent is in an app window now.'}.get(self.surface.kind, 'The agent is not in any window yet.')
+        windows = '\n'.join(await self.windows()) or 'none'
         past = ''.join(f'\nEarlier request: {short(q, 300)}\nResult: {short(a, 700)}\n' for q, a in self.past[-4:])
-        p = await self.engine.ask_json(f"""You plan work for an agent that can use a web browser (also incognito), installed Windows apps, and text files on a Windows PC. The agent does the work itself, by clicking, typing and reading.
+        p = await self.engine.ask_json(f"""You plan work for an agent that can use a web browser (also incognito), installed Windows apps, any window that is already open, and text files on a Windows PC. The agent does the work itself, by clicking, typing and reading.
 Today is {time.strftime('%A %d %B %Y')}.
 {past}
 New message from the user: {text}
 
-At the start nothing is open. Name the browser in a step only if the task needs a website; something in an installed app is done in that app.
+{now} These windows are open on the PC. The agent can look into each of them and work in it:
+{windows}
+
+If the user means something that is open there, the work is done in that window. Name the browser in a step only if the task needs another website; something in an installed app is done in that app.
 The agent has direct tools for: web search and pages, reading a whole page, clicking and typing, saving and reading text files (no editor needed), and notes.
 
 Give:
-- kind: "chat" if it only needs a direct reply (greetings, or questions about you or the earlier results). Otherwise "task".
+- kind: "chat" if it only needs a direct reply (greetings, or questions about you or the earlier results). You cannot see the screen while planning, but the agent can: whatever needs a look at it is a "task". Otherwise "task".
 - reply: for chat, the reply. Otherwise empty.
 - steps: for a task, 1 to 8 short steps in order, covering everything asked for. Each step is a result to reach, not a single click. Do not add things that were not asked for.
 - done_when: how to see that everything is finished. If the user wants it to go on until they say stop, or named no end: "the user says stop".""", PLAN, think=600)
@@ -849,16 +872,30 @@ Say what the problem is, a clearly different approach (another control, another 
             await self.browser.start()
             self.surface = self.browser
             return 'opened your browser'
-        if 'private apps' in self.rules.ask and PRIVATE_APPS.search(str(a['name'])) and not PRIVATE_APPS.search(self.request()):
-            answer = await self.ask(f'May I open {a["name"]}? You did not mention it. (yes / no)', 'confirm')
-            if not re.match(r'\s*(y|yes|ok|okay|sure|go ahead)\b', answer, re.I):
-                raise ToolError(f'the user said no: "{answer}"')
+        await self.private_app(str(a['name']))
         r = await self.desktop.open_app(str(a['name']))
         self.surface = self.desktop
         return r
 
+    async def private_app(self, name):
+        if 'private apps' in self.rules.ask and PRIVATE_APPS.search(name) and not PRIVATE_APPS.search(self.request()):
+            answer = await self.ask(f'May I open {name}? You did not mention it. (yes / no)', 'confirm')
+            if not re.match(r'\s*(y|yes|ok|okay|sure|go ahead)\b', answer, re.I):
+                raise ToolError(f'the user said no: "{answer}"')
+
     async def do_list_windows(self, a):
-        return 'Open windows: ' + ('; '.join(f'{w["app"]}: "{short(w["title"], 60)}"' for w in (await self.desktop.windows())[:25]) or 'none')
+        return 'Open windows:\n' + ('\n'.join(await self.windows()) or 'none')
+
+    async def do_use_window(self, a):
+        n = int(a['number'])
+        rows = await self.windows()                                  # only what is still open: a closed window must not lead to another one of the same app
+        if n not in self.open:
+            raise ToolError(f'there is no open window [{n}]. Open windows:\n' + ('\n'.join(rows) or 'none'))
+        w = self.open[n]
+        await self.private_app(f'{w["app"]}: "{short(w["title"], 80)}"')
+        r = await self.desktop.use_window(w)
+        self.surface = self.desktop
+        return r
 
     async def do_use_real_mouse(self, a):
         if self.surface is not self.desktop:

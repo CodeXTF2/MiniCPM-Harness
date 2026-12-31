@@ -8,7 +8,8 @@ from .worlds import Game
 
 
 class Screen:
-    kind, dialog, quick = 'browser', None, True
+    kind, dialog, quick, is_open, pid = 'browser', None, True, True, None
+    async def windows(self): return []
     def __init__(self): self.g = Game(3)
     async def start(self): pass
     async def close(self): pass

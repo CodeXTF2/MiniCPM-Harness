@@ -88,6 +88,7 @@ LABELS = {
     'wait': lambda a, q: f'Wait {a["seconds"]} s' if a.get('seconds') else 'Wait for the page',
     'open_app': lambda a, q: f'Open the app {a["name"]}',
     'list_windows': lambda a, q: 'List the open windows',
+    'use_window': lambda a, q: f'Use the open window [{a["number"]}]',
     'use_real_mouse': lambda a, q: 'Ask to use your mouse and keyboard',
     'use_browser': lambda a, q: 'Go back to the browser',
     'heard': lambda a, q: f'You said {q(a["text"])}',

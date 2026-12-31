@@ -37,7 +37,7 @@ class Screen:
     quick, hurry, same = False, None, True
     async def same_page(self): return self.same
     async def settle(self): pass
-    is_open = True
+    is_open, pid = True, 10
     async def start(self): self.is_open = True
     async def close(self): pass
     async def look(self):
@@ -54,6 +54,9 @@ class Desk(Screen):
     kind, real = 'desktop', False
     async def rest(self): pass
     async def open_app(self, name): self.done.append(name); return 'opened ' + name
+    shown = ()
+    async def windows(self): return list(self.shown)
+    async def use_window(self, w): self.done.append(w['window']); return 'now in ' + w['app']
 
 
 def make(tmp_path, calls, **kw):
@@ -461,6 +464,7 @@ async def test_burst_in_a_windows_app(tmp_path):
     async def raw(op, **args):
         ops.append(op)
         w = {'window': now['window'], 'pid': 1, 'exe': 'app.exe', 'title': 'App', 'minimized': False, 'frame': [0, 0, 100, 100]}
+        if op == 'bg.list': return [w | {'app': 'App'}]
         return {'app': {'name': 'App'}, 'window': w, 'elements': [{'id': 'e1', 'role': 'AXButton', 'title': 'One'}, {'id': 'e2', 'role': 'AXButton', 'title': 'Two'}]} if op == 'observe' else {'image_base64': None, 'screen_frame': [0, 0, 100, 100]} if op == 'bg.shot' else w
     d.raw, d.window, d.pid = raw, 5, 1
     await d.look()
@@ -481,7 +485,7 @@ async def test_burst_in_a_windows_app(tmp_path):
 def unopened(tmp_path, *calls):
     """As in real use: nothing is open, and the browser notes when it is started."""
     a, log = live(tmp_path, list(calls) + [('done', {'result': 'ok'})])
-    a.nothing = a.surface = A.Nothing()
+    a.nothing = a.surface = A.Nothing(a.windows)
     a.browser.is_open, a.browser.started = False, []
     async def start(): a.browser.is_open = True; a.browser.started.append(1)
     a.browser.start = start
@@ -507,6 +511,50 @@ async def test_a_closed_browser_is_not_opened_again_by_itself(tmp_path):
     a, log = unopened(tmp_path, ('open_app', {'name': 'Chrome'}), close, ('note', {'text': 'n'}))
     await go(a, 'do it')
     assert a.browser.started == [1] and a.surface is a.nothing and 'The browser was closed. The page was http://x/' in a.engine.acts[2]['attention']
+
+
+def window(h, app, title, pid=1): return {'window': h, 'app': app, 'title': title, 'pid': pid, 'exe': 'x.exe', 'minimized': False}
+
+
+async def test_windows_that_are_already_open_can_be_used(tmp_path):
+    a, log = unopened(tmp_path, ('use_window', {'number': 2}), ('click', {'id': 1}))
+    a.desktop.shown = [window(70, 'Editor', 'a.txt'), window(80, 'Editor', 'b.txt')]
+    await go(a, 'what does b.txt say?')
+    assert a.status == 'done' and a.desktop.done == [80, 1] and not a.browser.started       # the second window of the same app
+    assert '[2] Editor: "b.txt"' in a.engine.prompts[0]              # the planner knows them
+
+
+async def test_window_numbers_stay_and_a_closed_window_is_not_replaced(tmp_path):
+    a, log = unopened(tmp_path)
+    a.browser.is_open = True
+    a.desktop.shown = [window(70, 'Editor', 'a.txt'), window(80, 'Editor', 'b.txt'), window(90, 'Google Chrome', 'own', pid=10)]
+    assert await a.windows() == ['[1] Editor: "a.txt"', '[2] Editor: "b.txt"']               # its own browser is not the user's
+    a.desktop.shown = a.desktop.shown[1:]
+    assert await a.windows() == ['[2] Editor: "b.txt"']
+    with pytest.raises(ToolError, match='no open window .1.'): await a.do_use_window({'number': 1})
+    assert a.desktop.done == []
+
+
+async def test_private_windows_need_a_yes(tmp_path):
+    a, log = unopened(tmp_path, ('use_window', {'number': 1}))
+    a.desktop.shown = [window(70, 'Firefox', 'Chats - WhatsApp')]
+    a.say('tidy up')
+    while not a.asking: await asyncio.sleep(0.002)
+    a.say('no')
+    await a.task
+    assert a.desktop.done == [] and any(k == 'confirm' for k, d in log)
+
+
+async def test_using_a_window_leaves_it_where_it_is():
+    from harness.desktop import Desktop
+    d, ops = Desktop(), []
+    async def raw(op, **args):
+        ops.append(op)
+        return {'window': args['window'], 'pid': 5, 'exe': 'x.exe', 'minimized': False}
+    d.raw = raw
+    assert 'b.txt' in await d.use_window(window(80, 'Editor', 'b.txt', pid=5)) and d.window == 80 and ops == ['bg.active']
+    with pytest.raises(ToolError): await d.use_window(window(81, 'Terminal', 'x') | {'exe': 'cmd.exe'})
+    assert d.window == 80
 
 
 async def test_bursts_are_asked_for_everywhere(tmp_path):

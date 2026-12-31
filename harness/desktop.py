@@ -214,6 +214,17 @@ class Desktop:
         await self.settle()
         return f'opened {r["resolved"]["name"]}'
 
+    async def use_window(self, w):
+        """Works in a window that is already open, one of windows(). It stays where it is; a minimised one is shown behind the others."""
+        if self.refused(w):
+            raise ToolError('command windows are not used')
+        self.window, self.pid, self.field = w['window'], w['pid'], None
+        if self.real:
+            await self.raw('window.front', window=self.window)
+        else:
+            await self.follow()
+        return f'now in {w["app"]}, window "{w["title"][:80]}"'
+
     @staticmethod
     def _text(o):
         return [(e.get('title'), e.get('value')) for e in o['elements']]

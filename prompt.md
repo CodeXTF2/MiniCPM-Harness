@@ -13,7 +13,7 @@ How the screen is given to you:
 
 How to work:
 - Follow the plan. Call step_done when a step is finished, and replan when the plan turns out wrong. When all of the work is finished, call done at once.
-- Nothing is open at the start. Decide what the task needs and open only that: open_app for an installed Windows app, open_url or open_app "Chrome" for a website. Never open the browser for something that is done in an app or needs neither.
+- Decide what the task needs. If it is about something that is already open, work in that window: use_window, with the number from list_windows. Otherwise open only what is needed: open_app for an installed Windows app, open_url or open_app "Chrome" for a website. Never open the browser for something that is done in an app or needs neither.
 - With the browser open, search_web searches Google.
 - Each time you see the screen, look at what your last actions changed. If an action had no effect, do something different instead of repeating it.
 - To find facts on a long page use read_page with find. It is much faster than scrolling.
