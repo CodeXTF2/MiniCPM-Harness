@@ -356,7 +356,7 @@ static partial class Program
             if (!keyboard) return; // a click brings its window forward by itself
             var t = Target();
             if (t == h) throw new CuaError("no_target_window", "no other window is open; open the app first");
-            if (Terminals.Contains(Path.GetFileNameWithoutExtension(ExePath(Pid(t))))) throw new CuaError("no_target_window", "the window behind is a terminal, so no keys were sent; open or click the app to use first");
+            if (Environment.GetEnvironmentVariable("CUA_TERMINALS") == null && Terminals.Contains(Path.GetFileNameWithoutExtension(ExePath(Pid(t))))) throw new CuaError("no_target_window", "the window behind is a terminal, so no keys were sent; open or click the app to use first");
             for (int i = 0; i < 20 && Native.GetForegroundWindow() != t; i++) { if (i % 5 == 0) Activate(t); Pause(50); }
             if (Native.GetForegroundWindow() != t) throw new CuaError("no_target_window", "the app could not be brought to the front; click it first");
             wasFront = false;

@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 import websockets
 from PIL import Image, ImageChops
+from .rules import NEVER
 from .server import DATA, spawn
 
 JS = (Path(__file__).parent / 'page.js').read_text(encoding='utf-8')
@@ -165,6 +166,7 @@ class Browser:
     NAV_LIMIT = 20                                                   # seconds a site has to answer
 
     asked = 0                                                        # when the user last asked for a window from the taskbar
+    never = frozenset(NEVER)                                         # what stays blocked here, from prompt.md
     quick, rhythm = False, None                                      # live mode: shorter waits after an action
 
     def __init__(self, profile=None, downloads=None):
@@ -601,7 +603,7 @@ class Browser:
         for name, address in self.ENGINES.items():
             if name not in self.captcha_at:
                 await self.open_url(address + quote_plus(query))
-                if not await self.js('__agent.look().captcha'):
+                if 'captchas' not in self.never or not await self.js('__agent.look().captcha'):
                     return f'searched {name} for "{query}"' + (f' ({" and ".join(self.captcha_at)} asked for a CAPTCHA)' if self.captcha_at else '')
                 self.captcha_at.append(name)
         raise ToolError(f'{", ".join(self.captcha_at)} all ask for a CAPTCHA, which you must not solve. Open a site you know with open_url, or ask_user to solve it in the browser window')
@@ -614,7 +616,7 @@ class Browser:
         return p
 
     async def mouse(self, x, y, count=1, button='left'):
-        if await self.js(f'__agent.captchaAt({x},{y})'):
+        if 'captchas' in self.never and await self.js(f'__agent.captchaAt({x},{y})'):
             raise ToolError('this is a CAPTCHA and you must not solve it. Use another site, or ask_user to solve it in the browser window')
         await self.js(f'__agent.cursor({x},{y})')
         await self.page('Input.dispatchMouseEvent', type='mouseMoved', x=x, y=y)
@@ -679,7 +681,7 @@ class Browser:
         p = await self.find(id)
         name = re.sub(r'(?s)(?<=") (= "|[(]).*', '', p['label'])
         secret = ToolError('passwords are typed by the user. Use ask_user to ask them to sign in in the browser window')
-        if p['type'] == 'password':
+        if p['type'] == 'password' and 'passwords' in self.never:
             raise secret
         if p['type'].startswith('select-'):
             raise ToolError('this is a list; use choose_option with one of its options')
@@ -700,10 +702,10 @@ class Browser:
         with self.reacting():
             await self.mouse(p['x'], p['y'])
             await asyncio.sleep(0.05)
-            f = await self.js(f'__agent.ready({int(id)},{json.dumps(append)})')
+            f = await self.js(f'__agent.ready({int(id)},{json.dumps(append)},{json.dumps("passwords" not in self.never)})')
             if f.get('error') and not p['editable']:                 # a button that opens a field, for example a search
                 await self.settle(2)
-                f = await self.js(f'__agent.ready({int(id)},{json.dumps(append)})')
+                f = await self.js(f'__agent.ready({int(id)},{json.dumps(append)},{json.dumps("passwords" not in self.never)})')
             if f.get('error') == 'password':
                 raise secret
             if f.get('error'):
@@ -721,6 +723,8 @@ class Browser:
             await self.settle()
             await self._invalid()
         same = got is None or append or ' '.join(got.split()) == ' '.join(text.split())
+        if p['type'] == 'password' or f.get('secret'):
+            return f'typed the password into {name}' + (' and pressed Enter' if submit else '')
         return f'typed "{text[:80]}" into {name}' + (' and pressed Enter' if submit else '') + ('' if same else f' (the field now shows "{got[:60]}")')
 
     async def key(self, spec):
@@ -764,7 +768,7 @@ class Browser:
         for k in keys:
             parse_key(k)
         dead, done = [], []
-        if await self.js('__agent.captchaFocused()'):
+        if 'captchas' in self.never and await self.js('__agent.captchaFocused()'):
             raise ToolError('this is a CAPTCHA and you must not solve it. Use another site, or ask_user to solve it in the browser window')
         with self.reacting():
             await self.js('__agent.idle(true)')                      # first see what changes without any key
@@ -782,7 +786,7 @@ class Browser:
                 self.rhythm = ((self.current, before[0]['url'], before[1].size), time.time(), set(noise))
             await self.js('__agent.idle(false)')
             for k in keys:
-                if done and await self.js('__agent.captchaFocused()'):
+                if done and 'captchas' in self.never and await self.js('__agent.captchaFocused()'):
                     break
                 done.append(k)
                 await self.key(k)

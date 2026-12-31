@@ -50,12 +50,41 @@ $env:HARNESS_API_KEY = 'KEY'
 
 Use `turn` instead of `live` for turn mode. Screenshots and page text are sent to the server, so use HTTPS or a trusted network. Only the fork's servers have been tested.
 
+## Prompt and rules
+
+[prompt.md](prompt.md) holds the system prompt and what the agent may do. Edit it and restart the agent, or keep your own copy and pass it with `--prompt FILE` or `HARNESS_PROMPT`.
+
+```
+ask before: paying, deleting, sending, private apps, raising windows, real mouse
+never: passwords, captchas, command windows, other folders, programs
+---
+You are an agent that ...
+```
+
+Remove a word to lift that rule. Write `none` for an empty list. Everything below `---` is the system prompt.
+
+| `ask before` | The agent asks you before it |
+|---|---|
+| `paying`, `deleting`, `sending` | clicks such a button, unless your request mentions it |
+| `private apps` | opens a messenger, mail app or password manager you didn't mention |
+| `raising windows` | brings a covered app up for a moment to draw or click in it |
+| `real mouse` | uses your mouse and keyboard for apps that ignore background input |
+
+| `never` | The agent doesn't |
+|---|---|
+| `passwords` | type into password fields |
+| `captchas` | click or type in CAPTCHAs |
+| `command windows` | open terminals or the registry editor |
+| `other folders` | read or write files outside `harness-data\workspace` |
+| `programs` | write scripts or executables, such as `.ps1` or `.bat` |
+
+The code enforces both lists, and the model is told about the `never` rules. Rules you only write into the prompt are not enforced. `paying`, `deleting`, `sending` and `private apps` go by keywords and can miss something.
+
+Web pages can try to trick the agent. Without `command windows`, `other folders` and `programs` a page that succeeds can run commands on your PC. Passwords you give the agent are stored in its session files and sent to the model server.
+
 ## Limitations
 
-- It asks before paying, deleting, sending or opening messaging apps, unless your request mentions it. This is keyword matching, not a security boundary.
-- It won't type passwords, solve CAPTCHAs or use a command line.
-- File access is limited to `harness-data\workspace`.
-- Some apps ignore background input. It then asks to use your real mouse.
+- Some apps ignore background input and need the real mouse.
 - Drawing (e.g. in Paint) briefly brings the window to the front.
 - Apps can take focus for about 0.1 s when they open or receive text.
 

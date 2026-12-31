@@ -2,7 +2,7 @@
 import asyncio, json, sys, time
 from .agent import Agent
 from .browser import Browser
-from .options import engine as make_engine, parser
+from .options import engine as make_engine, parser, rules
 from .server import DATA
 
 
@@ -20,7 +20,7 @@ async def main():
         if kind == 'plan': d = {'plan': '\n' + agent.plan_text()}
         print(f'{time.time() - t0:6.1f}s {kind}: ' + ' '.join(f'{v}' if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in d.values() if v is not None)[:700], flush=True)
         if kind in ('ask', 'confirm'): asyncio.get_running_loop().call_later(0.5, agent.say, 'no' if kind == 'confirm' else 'Please decide yourself and continue.')
-    agent = Agent(engine, emit, browser=Browser(profile=root / 'profile', downloads=root / 'workspace' / 'downloads'), root=root)
+    agent = Agent(engine, emit, browser=Browser(profile=root / 'profile', downloads=root / 'workspace' / 'downloads'), root=root, rules=rules(p, a))
     for request in a.requests:
         print(f'\n>>> {request}'); agent.say(request)
         await asyncio.wait({agent.task}, timeout=limit)

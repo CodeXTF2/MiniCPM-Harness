@@ -152,7 +152,7 @@
       let r = null; const at = () => r ||= (b => ({ x: b.left + c.ox, y: b.top + c.oy, w: b.width, h: b.height }))(n.getBoundingClientRect());
       if (tag === 'IFRAME') {
         if (!shown || !inView(at(), clip)) return; flush();
-        if (isCaptcha(n)) return push('(a CAPTCHA: not for you to solve)', n);
+        if (isCaptcha(n)) return push('(a CAPTCHA)', n);
         let d = null; try { d = n.contentDocument; } catch {}
         if (d?.body) { const o = offset(d), v = cross(at(), clip); visit(d.body, { ...c, clip: v, pos: v, view: v, ox: o.x, oy: o.y, pre: false }); flush(); }
         else if (r.w > 60 && r.h > 40) { foreign++; push(`(embedded frame${n.title ? ` "${clean(n.title, 50)}"` : ''}: contents only visible in the picture, use click_at)`, n); }
@@ -284,13 +284,13 @@
       return { ...p, label, kind: kind(e), type: f.type === 'submit' && !f.form ? 'button' : f.type || '', editable: editable(f) };
     },
     // Before typing: selects the text of the field that has the focus after the click. A click can open another field than the one clicked.
-    ready(id, append) {
+    ready(id, append, secret) {
       let e = get(id), a = document.activeElement; while (a && (a.shadowRoot?.activeElement || a.tagName === 'IFRAME' && a.contentDocument)) a = a.shadowRoot?.activeElement || a.contentDocument.activeElement;
       if (a && a !== e && (editable(a) || a.tagName === 'BODY' && a.isContentEditable) && !(e && e.isContentEditable && e.contains(a))) e = a;
-      if (!e) return { error: 'gone' }; if (!editable(e)) return { error: 'not a text field' }; if (e.type === 'password') return { error: 'password' }; if (e.readOnly || e.disabled) return { error: 'read-only' };
+      if (!e) return { error: 'gone' }; if (!editable(e)) return { error: 'not a text field' }; if (e.type === 'password' && !secret) return { error: 'password' }; if (e.readOnly || e.disabled) return { error: 'read-only' };
       if (e !== a) e.focus();
       if (!e.isContentEditable) { if (!append) e.select(); else try { e.setSelectionRange(e.value.length, e.value.length); } catch {} }
-      return { id: idOf(e), rich: e.isContentEditable };
+      return { id: idOf(e), rich: e.isContentEditable, secret: e.type === 'password' };
     },
     set(id, v) { const e = get(id); if (!e) return; Object.getOwnPropertyDescriptor(e.ownerDocument.defaultView.HTMLInputElement.prototype, 'value').set.call(e, v); for (const t of ['input', 'change']) e.dispatchEvent(new Event(t, { bubbles: true })); },
     value(id) { const e = get(id); return e ? (e.isContentEditable ? e.innerText : e.value ?? '') : null; },

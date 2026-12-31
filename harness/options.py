@@ -4,12 +4,14 @@ from pathlib import Path
 from . import server
 from .duplex import LiveEngine
 from .engine import Engine
+from .rules import FILE, Rules
 
 
 def parser(prog, about):
     p = argparse.ArgumentParser(prog=prog, description=about)
     p.add_argument('--live', action='store_true', help='live mode: one screen and one action per beat')
     p.add_argument('--no-think', action='store_true', help='act without thinking first; /think on and /think off change it at any time')
+    p.add_argument('--prompt', metavar='FILE', type=Path, help=f'system prompt and rules (HARNESS_PROMPT, now {FILE})')
     g = p.add_argument_group('model server')
     g.add_argument('--api', metavar='URL', default=os.environ.get('HARNESS_API'), help='address of a running server, such as http://127.0.0.1:8080. Nothing is started then (HARNESS_API)')
     g.add_argument('--api-key', metavar='KEY', default=os.environ.get('HARNESS_API_KEY'), help='its key. Other programs can see it here, so better set HARNESS_API_KEY')
@@ -26,3 +28,10 @@ def engine(p, a):
         p.error(str(x))
     e.thinking = not a.no_think
     return e
+
+
+def rules(p, a):
+    try:
+        return Rules(a.prompt)
+    except ValueError as x:
+        p.error(str(x))

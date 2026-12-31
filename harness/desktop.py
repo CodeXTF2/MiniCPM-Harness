@@ -6,6 +6,7 @@ import asyncio, base64, io, json, os, re, subprocess
 from pathlib import Path
 from PIL import Image, ImageChops
 from .browser import ToolError, picture, picture_change
+from .rules import NEVER
 from .server import DATA, ROOT
 
 HELPER = Path(os.environ.get('CUA_HELPER') or ROOT / 'helper/bin/cua-helper.exe')
@@ -20,6 +21,7 @@ REFUSED_EXE = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', '
 
 class Desktop:
     kind = 'desktop'
+    never = frozenset(NEVER)                                         # what stays blocked here, from prompt.md
 
     def __init__(self, dry=False, status=lambda s: None):
         self.dry, self.status = dry, status
@@ -30,7 +32,7 @@ class Desktop:
     async def start(self):
         if self.proc and self.proc.poll() is None:
             return
-        env = {**os.environ, 'CUA_OWN_TITLE': TITLE, **({'CUA_DRY_RUN': '1'} if self.dry else {})}
+        env = {**os.environ, 'CUA_OWN_TITLE': TITLE, **({'CUA_DRY_RUN': '1'} if self.dry else {}), **({} if 'command windows' in self.never else {'CUA_TERMINALS': '1'})}
         # Not tied to our lifetime by force: when our end of the pipe closes it ends by itself.
         self.proc = subprocess.Popen([str(HELPER)], creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(DATA / 'helper.log', 'ab'), env=env)
         self.waiting = {}
@@ -113,7 +115,7 @@ class Desktop:
 
     async def follow(self):
         w = await self.raw('bg.active', window=self.window, pid=self.pid)
-        if w['exe'].lower() in REFUSED_EXE:
+        if self.refused(w):
             raise ToolError('command windows are not used')
         self.window, self.pid = w['window'], w['pid']
         if w['minimized']:
@@ -121,7 +123,7 @@ class Desktop:
         return w
 
     async def windows(self):
-        return [w for w in await self.raw('bg.list') if w['exe'].lower() not in REFUSED_EXE and TITLE not in w['title']]
+        return [w for w in await self.raw('bg.list') if not self.refused(w) and TITLE not in w['title']]
 
     async def look(self):
         if self.real:
@@ -150,15 +152,18 @@ class Desktop:
         return {'head': f'DESKTOP APP ({mode}): {o["app"]["name"]}, window "{o["window"]["title"]}"', 'text': '\n'.join(lines)[:7000], 'url': f'app:{o["app"]["name"]}/{o["window"]["title"]}',
                 'visual': True, 'b64': s['image_base64'], 'thumb': picture(base64.b64decode(s['image_base64'])) if s['image_base64'] else None}
 
+    def refused(self, w):
+        return 'command windows' in self.never and w['exe'].lower() in REFUSED_EXE
+
     def take_events(self):
         return []
 
     async def open_app(self, name):
-        if REFUSED.search(name):
+        if 'command windows' in self.never and REFUSED.search(name):
             raise ToolError('command windows and system tools are not allowed. Use another way')
         if not self.real:
             w = await self.quiet('bg.open', name=name, timeout=25)
-            if w['exe'].lower() in REFUSED_EXE:
+            if self.refused(w):
                 raise ToolError('command windows are not used')
             self.window, self.pid, self.field = w['window'], w['pid'], None
             await self.settle()
@@ -241,7 +246,7 @@ class Desktop:
         await self.raw('bg.raise', window=self.window)
 
     async def type(self, id, text, submit=False, append=False):
-        if (e := self._at(id))['kind'] == 'password':
+        if (e := self._at(id))['kind'] == 'password' and 'passwords' in self.never:
             raise ToolError('passwords are typed by the user; use ask_user')
         x, y, w, h = e['frame']
         self.field = (x + w / 2, y + h / 2)
@@ -252,6 +257,8 @@ class Desktop:
             await self.settle()
             if r.get('accepted') is False:
                 raise ToolError(f'the field did not take the text (it now holds "{(r.get("value") or "")[:80]}"). Click it first, or call use_real_mouse if the app ignores background input')
+            if e['kind'] == 'password':
+                return 'typed the password' + (' and pressed Enter' if submit else '')
             return f'typed "{text[:80]}" into {e["kind"]} "{e.get("title", "")}"' + (' and pressed Enter' if submit else '')
         await self.send('mouse.click', x=x + w / 2, y=y + h / 2)
         if not append:

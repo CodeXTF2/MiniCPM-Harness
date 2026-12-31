@@ -416,6 +416,15 @@ async def test_captcha(b, url):
         assert not (await open_(b, url + 'captcha.html' + kind))['captcha']
 
 
+async def test_lifted_rules(b, url, monkeypatch):
+    monkeypatch.setattr(b, 'never', frozenset())
+    await open_(b, url + 'captcha.html')
+    await b.mouse(150, 150)
+    s = await open_(b, url + 'form.html')
+    assert 'hunter2' not in await b.type(ident(s, 'password'), 'hunter2')
+    assert await b.js("document.querySelector('input[type=password]').value") == 'hunter2'
+
+
 @pytest.mark.parametrize('page', ['plain.html', 'locked.html'])
 async def test_cursor_overlay(b, url, page):
     s = await open_(b, url + page)

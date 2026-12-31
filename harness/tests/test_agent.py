@@ -4,6 +4,8 @@ import pytest
 from PIL import Image
 from harness import agent as A
 from harness.browser import ToolError
+from harness.rules import ASK, NEVER, Rules
+from harness.server import ROOT
 
 pytestmark = pytest.mark.asyncio
 
@@ -296,3 +298,56 @@ async def test_no_thinking_reaches_the_turn_model():
         with pytest.raises(A.EngineError): await e.chat([], think=500)
     assert sent[0]['chat_template_kwargs'] == {'enable_thinking': True} and sent[0]['thinking_budget_tokens'] == 500
     assert sent[1]['chat_template_kwargs'] == {'enable_thinking': False} and 'thinking_budget_tokens' not in sent[1]
+
+
+# ── prompt.md ──
+def rules(tmp_path, ask='none', never='none', prompt='Be quick.'):
+    f = tmp_path / 'my.md'
+    f.write_text(f'# note\nask before: {ask}\nnever: {never}\n---\n{prompt}\n', encoding='utf-8')
+    return Rules(f)
+
+
+async def test_default_rules_are_all_on():
+    r = Rules(ROOT / 'prompt.md')
+    assert r.ask == set(ASK) and r.never == set(NEVER) and r.prompt.startswith('You are an agent') and all(s in r.prompt for s in NEVER.values())
+
+
+async def test_own_prompt_reaches_the_model(tmp_path):
+    a, log = make(tmp_path, [('done', {'result': 'ok'})])
+    a.rules = rules(tmp_path, never='captchas')
+    await go(a, 'x')
+    system = json.dumps(a.engine.seen[0])
+    assert 'Be quick.' in system and 'Never solve a CAPTCHA' in system and 'Never type a password' not in system
+
+
+async def test_lifted_questions_are_not_asked(tmp_path):
+    a, log = make(tmp_path, [('click', {'id': 1}), ('open_app', {'name': 'WhatsApp'}), ('use_real_mouse', {}), ('done', {'result': 'ok'})])
+    a.rules, a.browser.label = rules(tmp_path), 'button "Delete"'
+    await go(a, 'look at the page')
+    assert a.browser.done == [1] and a.desktop.done == ['WhatsApp'] and a.desktop.real and not [k for k, d in log if k in ('ask', 'confirm')]
+
+
+async def test_file_rules(tmp_path):
+    a, log = make(tmp_path, [])
+    out = tmp_path / 'elsewhere' / 'x.txt'
+    for name in (str(out), '../x.txt', 'run.ps1'):
+        with pytest.raises(ToolError): await a.do_write_file({'name': name, 'text': 'x'})
+    a.rules = rules(tmp_path)
+    assert str(out) in await a.do_write_file({'name': str(out), 'text': 'x'}) and out.read_text() == 'x'
+    assert 'saved run.ps1' in await a.do_write_file({'name': 'run.ps1', 'text': 'x'})
+    with pytest.raises(ToolError, match='only by the user'): await a.do_write_file({'name': str(a.rules.file), 'text': 'x'})
+
+
+async def test_command_windows_can_be_allowed():
+    from harness.desktop import Desktop
+    d = Desktop(dry=True)
+    assert d.refused({'exe': 'cmd.exe'})
+    d.never = frozenset()
+    assert not d.refused({'exe': 'cmd.exe'})
+
+
+@pytest.mark.parametrize('text,words', [('never: none\n---\nx', 'ask before'), ('ask before: payin\nnever: none\n---\nx', 'payin'), ('ask before: none\nnever: none\nx', '---'), ('ask before: none\nnever: none\nnver: x\n---\nx', 'nver')])
+async def test_mistakes_in_the_file_are_reported(tmp_path, text, words):
+    (tmp_path / 'p.md').write_text(text)
+    with pytest.raises(ValueError, match=words): Rules(tmp_path / 'p.md')
+    with pytest.raises(ValueError, match='cannot read'): Rules(tmp_path / 'none.md')

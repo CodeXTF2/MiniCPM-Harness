@@ -125,11 +125,11 @@ def main():
             agent.engine.thinking = not a.no_think
             asyncio.run(run(agent))
     else:
-        asyncio.run(start(options.engine(p, a)))
+        asyncio.run(start(options.engine(p, a), options.rules(p, a)))
 
 
-async def start(engine):
-    await run(Agent(engine))
+async def start(engine, rules):
+    await run(Agent(engine, rules=rules))
 
 
 if __name__ == '__main__':
