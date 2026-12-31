@@ -12,7 +12,7 @@ python -m venv .venv
 .\helper\build.ps1
 ```
 
-Then build the model server, [our llama.cpp-omni fork](https://github.com/CodeXTF2/llama.cpp-omni), and download the weights: see its [docs/agent-server.md](https://github.com/CodeXTF2/llama.cpp-omni/blob/master/docs/agent-server.md). By default the harness looks for the fork in `..\llama.cpp-omni` and the weights in `models`.
+Then build the model server, using the official llama.cpp-omni or [my optimized fork](https://github.com/CodeXTF2/llama.cpp-omni), and download the weights: see its [docs/agent-server.md](https://github.com/CodeXTF2/llama.cpp-omni/blob/master/docs/agent-server.md). By default the harness looks for the fork in `..\llama.cpp-omni` and the weights in `models`.
 
 ## Usage
 
