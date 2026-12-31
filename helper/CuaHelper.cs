@@ -306,7 +306,8 @@ static partial class Program
     {
         if (Native.IsIconic(h)) Native.ShowWindow(h, 9);
         // Windows only lets the process that produced the last input change the foreground window; a no-op mouse event qualifies.
-        Input.Raw(new Native.INPUT { type = 0, u = new Native.UNION { mi = new Native.MOUSEINPUT { flags = 0x0001 } } });
+        // It is refused while the lock screen, a permission prompt or an administrator window is in front. That is no error here: callers look at what is in front.
+        try { Input.Raw(new Native.INPUT { type = 0, u = new Native.UNION { mi = new Native.MOUSEINPUT { flags = 0x0001 } } }); } catch (CuaError) { }
         Native.SetForegroundWindow(h);
     }
 

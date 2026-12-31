@@ -188,8 +188,11 @@ class Browser:
         self.nav, self.net, self.files, self.crashed = {}, {}, {}, set()  # sessions waiting for a new page, running requests, downloads, crashed tabs
 
     # ── connection ──
+    @property
+    def is_open(self): return bool(self.ws and self.reader and not self.reader.done())
+
     async def start(self):
-        if self.ws and self.reader and not self.reader.done():
+        if self.is_open:
             return
         self._reset()                                                # sessions: target id -> session id
         port_file = self.profile / 'DevToolsActivePort'
@@ -577,7 +580,7 @@ class Browser:
         s = self.sessions.get(self.current)
         return any(x == s and time.time() - t < 2.5 for x, t in self.net.values())
 
-    async def seen(self):
+    async def same_page(self):
         """Is this still the page of the last look? If not, or if a message box is open, nothing decided on that look may be done."""
         return not self.dialog and not self.loading() and await self.js('__agent.looked()')
 
@@ -710,7 +713,7 @@ class Browser:
             if not self.dialog and not self.loading() and (bad := await self.js('__agent.takeInvalid()', tries=1)):
                 self.events.append('the form was not sent. ' + '; '.join(bad))
 
-    async def _same_page(self):
+    async def _require_page(self):
         if not self.dialog and not await self.js('__agent.looked()'):
             raise ToolError('another page has come in. Look at the current screen')
 
@@ -732,7 +735,7 @@ class Browser:
         return f'clicked {re.sub(r" [(](not )?checked[)]", "", p["label"])}' + (f', now{now}' if now else '')
 
     async def click_at(self, x, y, double=False):
-        await self._same_page()
+        await self._require_page()
         v = (await self.page('Page.getLayoutMetrics'))['cssVisualViewport']
         with self.reacting():
             await self.mouse(min(max(x, 0), 999) / 1000 * v['clientWidth'], min(max(y, 0), 999) / 1000 * v['clientHeight'], 2 if double else 1)
@@ -741,7 +744,7 @@ class Browser:
         return f'clicked the point {x},{y}'
 
     async def drag(self, points):
-        await self._same_page()
+        await self._require_page()
         v = (await self.page('Page.getLayoutMetrics'))['cssVisualViewport']
         at = [(min(max(x, 0), 999) / 1000 * v['clientWidth'], min(max(y, 0), 999) / 1000 * v['clientHeight']) for x, y in points]
         with self.reacting():

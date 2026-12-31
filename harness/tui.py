@@ -19,7 +19,7 @@ from textual.widget import Widget
 from textual.widgets import Markdown, Static, TextArea
 from .agent import STOP, short
 from .engine import CONTEXT
-from .options import burst, delay
+from .options import burst, delay, frames
 
 TITLE = 'MiniCPM Agent'                                              # the desktop helper finds our own window by this title
 MAX_ITEMS = 500
@@ -34,9 +34,11 @@ HELP = """Type what you want done, in your own words. You can also type while th
 /resume     list unfinished tasks; /resume 2 goes on with number 2
 /files      show the files the agent has made
 /show       bring the window the agent works in to the front
+/compact    summarise the older steps now to free context; /compact and a text says what to keep in detail
 /think      turn thinking on or off; also /think on, /think off
 /delay      live mode: seconds between an action and the next look, such as /delay 0.5; /delay auto
 /burst      live mode: up to so many actions from one look, and the seconds between them, such as /burst 3 0.2
+/frames     live mode: /frames hd for detailed pictures, /frames compressed for speed
 /quit       close (or press Ctrl+C twice)
 
 Ctrl+T      show or hide the full thoughts
@@ -477,7 +479,7 @@ class Tui(App):
         speed, used = a.engine.last.get('predicted_per_second'), a.engine.used
         surface = getattr(a.surface, 'kind', '')
         parts = ['' if self.at_end else '↓ Ctrl+End', '' if a.engine.thinking else 'no thinking', f'{speed:.0f} tokens/s' if speed else 'live' if getattr(a.engine, 'live', False) else '', f'context {used / getattr(a.engine, "context", CONTEXT):.0%}' if used else '',
-                 'browser' if surface == 'browser' else 'desktop app' + (', your mouse' if getattr(a.surface, 'real', False) else '') if surface else '']
+                 'nothing open' if surface == 'nothing' else 'browser' if surface == 'browser' else 'desktop app' + (', your mouse' if getattr(a.surface, 'real', False) else '') if surface else '']
         parts = [p for p in parts if p]
         while parts and left.cell_len + 2 + len(' · '.join(parts)) > width:     # a narrow window: the state matters most
             parts.pop(0)
@@ -495,7 +497,7 @@ class Tui(App):
         if text.startswith('/'):
             name, _, rest = text[1:].partition(' ')
             command = {'help': self.cmd_help, 'stop': self.cmd_stop, 'new': self.cmd_new, 'resume': self.cmd_resume, 'files': self.cmd_files,
-                       'show': lambda _: self.start_job(self.show_window()), 'think': self.cmd_think, 'delay': self.cmd_delay, 'burst': self.cmd_burst, 'quit': self.cmd_quit}.get(name.lower())
+                       'show': lambda _: self.start_job(self.show_window()), 'compact': self.cmd_compact, 'think': self.cmd_think, 'delay': self.cmd_delay, 'burst': self.cmd_burst, 'frames': self.cmd_frames, 'quit': self.cmd_quit}.get(name.lower())
             self.add(Line(text, '> ', FG, classes='user'))
             return command(rest.strip()) if command else self.say_line(f'There is no command /{name}. /help shows all commands.', YELLOW)
         if not text:
@@ -614,6 +616,24 @@ class Tui(App):
             except ValueError as e:
                 return self.say_line(str(e), YELLOW)
         self.say_line('Bursts are off: one action from each look.' if engine.burst == 1 else f'Bursts: up to {engine.burst} actions from each look, {engine.burst_delay:g} s apart.')
+
+    def cmd_frames(self, kind):
+        engine = self.agent.engine
+        if not getattr(engine, 'live', False):
+            return self.say_line('This is only for live mode. Turn mode always sends detailed pictures.', YELLOW)
+        if kind:
+            try:
+                engine.frames = frames(kind)
+            except ValueError as e:
+                return self.say_line(str(e), YELLOW)
+        self.say_line('Frames: hd. The model sees more detail, but each step takes longer.' if engine.frames == 'hd' else 'Frames: compressed. Fast, but small things in pictures are hard to see.')
+
+    def cmd_compact(self, focus):
+        if self.held or self.job and not self.job.done():
+            return self.say_line('Something is still loading. Try /compact again in a moment.', YELLOW)
+        told = self.agent.ask_compact(focus)
+        if told:
+            self.say_line(told)
 
     def cmd_think(self, which):
         engine, which = self.agent.engine, which.lower()

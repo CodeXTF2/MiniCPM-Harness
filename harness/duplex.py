@@ -46,10 +46,10 @@ class Live:
     async def say(self, text): await self.send({'type': 'standalone_event', 'content': text, 'event_id': f'typed-{self.n}'})
     async def result(self, call_id, text): await self.send({'type': 'tool_result', 'tool_call_id': call_id, 'content': text})
 
-    async def beat(self, picture, require=0, calls=1):
-        """calls: how many the model may make at most. It can always make fewer."""
+    async def beat(self, picture, require=0, calls=1, tiles=1):
+        """calls: how many the model may make at most. It can always make fewer. tiles: the picture is cut into so many at most, for more detail."""
         self.n += 1
-        await self.send({'type': 'input.append', 'input': {'input_id': f'u{self.n}', 'audio_base64': SILENCE, 'sample_rate': 16000, 'video_frames': [picture], 'hints': {'require_action': require, 'max_calls': calls, 'single_call': calls == 1}}})
+        await self.send({'type': 'input.append', 'input': {'input_id': f'u{self.n}', 'audio_base64': SILENCE, 'sample_rate': 16000, 'video_frames': [picture], 'max_slice_nums': tiles, 'hints': {'require_action': require, 'max_calls': calls, 'single_call': calls == 1}}})
         while True:
             m = await self.get()
             self.used = (m.get('metrics') or m).get('kv_cache_length') or self.used
@@ -60,14 +60,14 @@ class Live:
         await self.ws.close()
 
 
-async def ask(engine, prompt, schema, picture=None, budget=700, thinking=True):
+async def ask(engine, prompt, schema, picture=None, budget=700, thinking=True, tiles=1):
     """One question with a structured answer, in a short session of its own."""
     s = Live(engine)
     await s.open(f'Read the message, look at the picture if it matters, {"think briefly, " if thinking else ""}then call answer once.', [{'type': 'function', 'function': {'name': 'answer', 'description': 'Gives your answer.', 'parameters': schema}}], budget)
     try:
         await s.say(prompt)
         for i in range(3):
-            async for m in s.beat(picture or BLANK, 1 if thinking and i < 2 else 2):
+            async for m in s.beat(picture or BLANK, 1 if thinking and i < 2 else 2, tiles=tiles if picture else 1):
                 if m['type'] == 'response.tool_call.done' and isinstance((m.get('call') or {}).get('arguments'), dict):
                     return m['call']['arguments']
     finally:
@@ -89,9 +89,10 @@ This is a live session. Every beat shows the current screen, and in every beat y
 """
 MANY = '''
 
-This is a live session. Every beat shows the current screen, and in every beat you act: with one action, or with up to {} when they belong together and you need not see the screen in between, such as typing an answer and clicking its button. Use only what is on the current screen. If you need to see what an action does, send only that one. You see what they did in the next beat.
+This is a live session. Every beat shows the current screen, and in every beat you act with up to {} tool calls. They run in the order you make them, before you see the screen again. When you already know the next actions from this screen, make all of these calls in this beat instead of one per beat. Make a single call when you must see what it does before you can choose the next one, such as opening a page or a menu. Never guess what is not on the screen yet. You see what the calls did in the next beat.
 '''
 THINK = 'Before each action think in one short sentence: what does the screen show, and is "Finished when" reached? If it is, call done and do nothing more.'
+THINK_MANY = 'Before you act think in one short sentence: is "Finished when" reached, and which next actions are already clear from this screen? If it is reached, call done and do nothing more. If not, call all of those actions now, up to {}.'
 NO_THINK = 'Act at once. If the screen shows that "Finished when" is reached, the action is done.'
 
 
@@ -100,6 +101,7 @@ class LiveEngine:
     live = True
     thinking = True                                                  # False: it acts at once in every beat (--no-think, /think off)
     delay = None                                                     # seconds between an action and the next look; None: until the page reacts (--delay, /delay)
+    frames = 'compressed'                                            # 'hd': detailed pictures, slower (--frames, /frames)
     burst, burst_delay = 1, 0.2                                      # the most actions from one look at the screen, and the seconds between them (--burst, --burst-delay, /burst)
     def __init__(self, url=None, key=None, args=(), env=None):
         self.server, self.context = Server('live', url, key, args, env), CONTEXT
@@ -109,6 +111,9 @@ class LiveEngine:
 
     @property
     def used(self): return self.session.used if self.session else 0
+
+    @property
+    def tiles(self): return 4 if self.frames == 'hd' else 1          # one tile is about 530 x 370 pixels, four show nearly all of a 1120 pixel screenshot
 
     async def ensure(self, status=lambda s: None):
         if not self.server.alive:
@@ -151,7 +156,7 @@ class LiveEngine:
             await self.end()
         if not self.session:
             s = Live(self.server)
-            await s.open(opening() + (RULES if self.burst == 1 else MANY.format(self.burst)) + (THINK if self.thinking else NO_THINK), tools, budget=min(1600, 160 * self.burst))       # room for whole actions in one beat; the beat ends with the last one allowed
+            await s.open(opening() + (RULES if self.burst == 1 else MANY.format(self.burst)) + (NO_THINK if not self.thinking else THINK if self.burst == 1 else THINK_MANY.format(self.burst)), tools, budget=min(1600, 160 * self.burst))       # room for whole actions in one beat; the beat ends with the last one allowed
             self.session, self.setup = s, setup
             self.opened += 1
         s, t0 = self.session, time.time()
@@ -169,7 +174,7 @@ class LiveEngine:
         out = {'think': '', 'text': '', 'calls': [], 'finish': None}
         try:
             for i in range(24):
-                async for m in s.beat(picture or BLANK, 1 if self.thinking and i < (14 if think else 1) else 2, calls=self.burst):
+                async for m in s.beat(picture or BLANK, 1 if self.thinking and i < (14 if think else 1) else 2, calls=self.burst, tiles=self.tiles if picture else 1):
                     if m['type'] == 'response.think.delta':
                         t = ''.join(x.get('text', '') for x in m['steps']); out['think'] += t
                         on_think and on_think(t)
@@ -189,7 +194,7 @@ class LiveEngine:
     async def ask_json(self, prompt, schema, image=None, think=500, **kw):
         await self.end()
         try:
-            return await ask(self.server, prompt, schema, image, max(200, think), self.thinking)
+            return await ask(self.server, prompt, schema, image, max(200, think), self.thinking, self.tiles)
         finally:
             await asyncio.sleep(0.2)
 

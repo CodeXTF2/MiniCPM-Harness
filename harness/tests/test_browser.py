@@ -606,13 +606,13 @@ async def test_a_control_that_became_another_is_not_clicked(b, url):
 
 async def test_numbers_do_not_carry_over_to_a_page_nobody_looked_at(b, url):
     await b.open_url(url + 'restless.html')
-    i = ident(await b.look(), 'button "Dive"'); assert await b.seen()
+    i = ident(await b.look(), 'button "Dive"'); assert await b.same_page()
     await b.js(f"void setTimeout(() => location.href = {json.dumps(url + 'restless.html?2')}, 50)")
     await asyncio.sleep(1)
-    assert not await b.seen()
+    assert not await b.same_page()
     for act in (b.click(i), b.type(i, 'x'), b.click_at(500, 500), b.choose(i, 'x')):
         with pytest.raises(ToolError, match='another page has come in'): await act
-    s = await b.look(); assert await b.seen() and '0 dives' in s['text']
+    s = await b.look(); assert await b.same_page() and '0 dives' in s['text']
     await b.click(ident(s, 'button "Dive"'))
 
 

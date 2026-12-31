@@ -15,6 +15,7 @@ ROLES = {'AXButton': 'button', 'AXMenuButton': 'button', 'AXTextField': 'input',
          'AXSlider': 'slider', 'AXIncrementor': 'number', 'AXMenuItem': 'menuitem', 'AXTab': 'tab', 'AXRow': 'row', 'AXCell': 'cell', 'AXImage': 'image', 'AXStaticText': 'text', 'AXSecureTextField': 'password'}
 IDLE_MS = 2500
 PAUSE_MS = 700
+LOOKS = {'user.idle', 'observe', 'screenshot', 'bg.active', 'bg.list', 'bg.shot', 'bg.ready', 'window.front'}      # change nothing in the app, so they can be asked again
 REFUSED = re.compile(r'\b(cmd|command prompt|powershell|pwsh|terminal|wsl|ubuntu|debian|registry editor|regedit|run|git bash|cygwin|computer management|group policy)\b', re.I)
 REFUSED_EXE = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', 'conhost.exe', 'openconsole.exe', 'regedit.exe', 'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe', 'mmc.exe'}
 
@@ -37,27 +38,40 @@ class Desktop:
         # Not tied to our lifetime by force: when our end of the pipe closes it ends by itself.
         self.proc = subprocess.Popen([str(HELPER)], creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(DATA / 'helper.log', 'ab'), env=env)
         self.waiting = {}
-        self.reader = asyncio.create_task(self._read(self.proc))
+        self.reader = asyncio.create_task(self._read(self.proc, self.waiting))
 
-    async def _read(self, proc):
+    async def _read(self, proc, waiting):
+        """waiting: the requests to this helper. One that is started after it has its own."""
         while line := await asyncio.to_thread(proc.stdout.readline):
-            m = json.loads(line)
-            f = self.waiting.pop(m.get('id'), None)
+            try:
+                m = json.loads(line)
+            except ValueError:                                       # cut off when it stopped
+                continue
+            f = waiting.pop(m.get('id'), None)
             if f and not f.done():
                 f.set_result(m)
-        for f in self.waiting.values():
-            f.done() or f.set_result({'ok': False, 'error': 'helper: the desktop helper stopped'})
+        await asyncio.to_thread(proc.wait)                           # so that start() sees that it is gone
+        for f in waiting.values():
+            f.done() or f.set_result(None)
 
     async def raw(self, op, timeout=15, **args):
-        await self.start()
-        self.n += 1
-        f = self.waiting[self.n] = asyncio.get_running_loop().create_future()
-        self.proc.stdin.write((json.dumps({'id': self.n, 'op': op, **args}) + '\n').encode())
-        self.proc.stdin.flush()
-        try:
-            m = await asyncio.wait_for(f, timeout)
-        except asyncio.TimeoutError:
-            raise ToolError(f'Windows did not respond ({op})') from None
+        for again in (False, True):
+            await self.start()
+            self.n += 1
+            f = self.waiting[self.n] = asyncio.get_running_loop().create_future()
+            try:
+                self.proc.stdin.write((json.dumps({'id': self.n, 'op': op, **args}) + '\n').encode())
+                self.proc.stdin.flush()
+            except OSError:                                          # it stopped just now; the reader answers with None
+                pass
+            try:
+                m = await asyncio.wait_for(f, timeout)
+            except asyncio.TimeoutError:
+                raise ToolError(f'Windows did not respond ({op})') from None
+            if m or again or op not in LOOKS:
+                break
+        if not m:
+            raise ToolError('the desktop helper stopped during this action and is started again. Look at the screen: the action may or may not have worked')
         if not m['ok']:
             raise ToolError(m['error'])
         return m['result']
@@ -117,7 +131,7 @@ class Desktop:
         else:
             await self.follow()
 
-    async def seen(self):
+    async def same_page(self):
         before = self.window
         if self.real:
             self.window = (await self.raw('user.idle'))['window']
@@ -177,11 +191,17 @@ class Desktop:
         if 'command windows' in self.never and REFUSED.search(name):
             raise ToolError('command windows and system tools are not allowed. Use another way')
         if not self.real:
-            w = await self.quiet('bg.open', name=name, timeout=25)
-            if self.refused(w):
-                raise ToolError('command windows are not used')
-            self.window, self.pid, self.field = w['window'], w['pid'], None
-            await self.settle()
+            for again in (False, True):
+                w = await self.quiet('bg.open', name=name, timeout=25)
+                if self.refused(w):
+                    raise ToolError('command windows are not used')
+                self.window, self.pid, self.field = w['window'], w['pid'], None
+                try:
+                    await self.settle()
+                    break
+                except ToolError as e:                               # some apps replace their first window while they start: take the one that is there now
+                    if again or not str(e).startswith('window_gone'):
+                        raise
             last, end = None, asyncio.get_running_loop().time() + 5  # a starting app shows its controls bit by bit
             while not self.dry and asyncio.get_running_loop().time() < end:
                 now = len((await self.raw('observe', window=self.window, max_elements=140, budget_ms=900))['elements'])

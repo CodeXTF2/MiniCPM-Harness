@@ -24,12 +24,15 @@ Then build the model server, using the official llama.cpp-omni or [my optimized 
 .\agent.ps1 --no-think   # skip thinking, works in both modes
 .\agent.ps1 --delay 0.5  # fixed wait after every action, from 0 seconds upwards
 .\agent.ps1 --burst 3    # up to 3 actions from one look, 0.2 s apart (--burst-delay)
+.\agent.ps1 --frames hd  # detailed pictures, slower
 .venv\Scripts\python.exe -m harness.cli "request"   # single request, no TUI
 ```
 
 Without `--delay` (or `HARNESS_DELAY`), live mode looks again as soon as the page reacts, after 0.2 s at the latest. `/delay 0.5` and `/delay auto` change it while it runs. A newly opened page always gets up to 0.8 s to load.
 
 With `--burst N` (or `HARNESS_BURST`) the model may send up to N actions at once; it decides how many. A burst ends early when an action fails or another page or window opens. `/burst 3 0.2` changes it while it runs, `/burst 1` turns it off. It is off by default: on pages that change with every click, the model tends to guess ahead.
+
+Live mode sends `compressed` pictures by default, about 530 x 370 pixels. `--frames hd` (or `HARNESS_FRAMES`, or `/frames hd` while it runs) sends about 4 times the pixels, for games, drawings and apps where the text of the page is not enough. The text of a page is sent as text either way. A model server on another machine must be up to date and started with `agent-serve.py`; others ignore it.
 
 Type a request, or a correction while it works. Esc stops, `continue` resumes, `/help` lists the commands.
 
@@ -92,7 +95,7 @@ Web pages can try to trick the agent. Without `command windows`, `other folders`
 
 ## Context
 
-Both modes run with 131,072 tokens. When fewer than 15% are left, the agent summarizes the older steps and keeps the recent ones, the plan, your request and its notes word for word. The compaction is ported from [oh-my-pi](https://github.com/can1357/oh-my-pi).
+Both modes run with 131,072 tokens. When fewer than 15% are left, the agent summarizes the older steps and keeps the recent ones, the plan, your request and its notes word for word. `/compact` does it at any time; `/compact the prices` also says what the summary should pay attention to. The compaction is ported from [oh-my-pi](https://github.com/can1357/oh-my-pi).
 
 To use less graphics memory, start the server yourself with a smaller `--context`. The agent adapts to it.
 

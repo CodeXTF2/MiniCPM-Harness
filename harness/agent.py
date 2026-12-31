@@ -3,7 +3,7 @@
 look at the screen -> model picks exactly one tool -> run it -> note what changed -> repeat, until the model calls `done`.
 History holds short action results. The current screen is sent fresh each turn and never kept, so hundreds of steps fit.
 """
-import asyncio, json, re, time
+import asyncio, contextlib, json, re, time
 from pathlib import Path
 import httpx
 from websockets.exceptions import WebSocketException
@@ -28,8 +28,8 @@ def tool(name, description, params=None, need=()):
 
 
 TOOLS = [
-    tool('search_web', 'Search Google in your browser. incognito as in open_url', {'query': S, 'incognito': B}, ['query']),
-    tool('open_url', 'Open a web address in your browser. incognito opens it in an incognito window, which stays in use until you switch tabs; use it only when the user asks for it', {'url': S, 'incognito': B}, ['url']),
+    tool('search_web', 'Search Google. Your browser must be open. incognito as in open_url', {'query': S, 'incognito': B}, ['query']),
+    tool('open_url', 'Open a web address. This opens your browser if it is closed. incognito opens it in an incognito window, which stays in use until you switch tabs; use it only when the user asks for it', {'url': S, 'incognito': B}, ['url']),
     tool('click', 'Click a numbered control', {'id': I, 'double': B, 'right': B}, ['id']),
     tool('click_at', 'Click a point on the picture. x and y are 0 to 1000 from the top left', {'x': I, 'y': I, 'double': B}, ['x', 'y']),
     tool('drag', 'Press at the first point of the picture, move through the others and let go. For drawing, moving things, sliders. Points are [x, y] from 0 to 1000. For a circle or rectangle choose that shape in the app first, then drag from corner to corner',
@@ -43,10 +43,10 @@ TOOLS = [
     tool('answer_dialog', 'Answer an open message box of a web page', {'accept': B, 'text': S}, ['accept']),
     tool('read_page', 'Get the full text of the whole page, also the parts not on screen. Give find to get only the parts about something', {'find': S, 'part': {'type': 'integer', 'description': 'Which part of a long text, starting at 1'}}),
     tool('wait', 'Do nothing this turn, because something is still loading or running. It ends as soon as something changes. seconds: only to wait for a fixed time', {'seconds': {'type': 'integer', 'minimum': 1, 'maximum': 60}}),
-    tool('open_app', 'Open or switch to an installed Windows app, such as Notepad. Not for websites', {'name': S}, ['name']),
+    tool('open_app', 'Open or switch to an installed Windows app by its name, such as Notepad. "Chrome" opens your own browser', {'name': S}, ['name']),
     tool('list_windows', 'List the open app windows'),
     tool('use_real_mouse', 'Only when an app ignored background clicks or typing: ask the user to lend you the real mouse and keyboard for this app'),
-    tool('use_browser', 'Go back from a Windows app to your browser'),
+    tool('use_browser', 'Go back from a Windows app to your browser, if it is open'),
     tool('note', 'Save facts you will need later. Notes are always shown to you', {'text': S}, ['text']),
     tool('step_done', 'Mark a step of the plan as finished, together with all steps before it. If everything is finished call done directly instead', {'step': I, 'result': {'type': 'string', 'description': 'What came out of it'}}, ['step', 'result']),
     tool('replan', 'Replace the unfinished steps of the plan', {'steps': {'type': 'array', 'items': S, 'minItems': 1, 'maxItems': 15}}, ['steps']),
@@ -100,8 +100,26 @@ class Interrupted(Exception):
     """The user said something while the model was thinking."""
 
 
+class Nothing:
+    """In front of the agent when a task starts: neither the browser nor an app. The model decides what the task needs and opens that."""
+    kind, hurry = 'nothing', None
+    HOW = 'nothing is open. If the task needs a website: open_url, or open_app "Chrome" and then search_web. If it needs an installed app: open_app with its name'
+
+    async def look(self):
+        return {'head': self.HOW[0].upper() + self.HOW[1:] + '. Otherwise open nothing.', 'text': '', 'url': 'nothing', 'visual': False, 'b64': None, 'thumb': None}
+
+    async def none(self, *a, **k):
+        raise ToolError(self.HOW)
+
+    find = click = click_at = drag = type = press = scroll = read = lift = pause = show = none
+    async def settle(self): pass
+    async def same_page(self): return True
+    def take_events(self): return []
+
+
 class Agent:
-    def __init__(self, engine, emit=lambda kind, **d: None, browser=None, desktop=None, root=None, rules=None):
+    def __init__(self, engine, emit=lambda kind, **d: None, browser=None, desktop=None, root=None, rules=None, start=None):
+        """start: the surface a task begins on, normally none (for tests)."""
         self.engine, self.emit = engine, emit
         self.root = Path(root or DATA)
         self.workspace = self.root / 'workspace'
@@ -113,6 +131,7 @@ class Agent:
         self.inbox, self.asking, self.task = [], None, None
         self.rules = rules or Rules()
         self.browser.never = self.desktop.never = self.rules.never
+        self.nothing = start or Nothing()
         self.past = []                                               # earlier requests in this chat: (request, result)
         self.reset('')
 
@@ -121,11 +140,11 @@ class Agent:
         self.plan, self.notes, self.extra = [], [], []               # plan: {'text','done','result'}; extra: later messages from the user
         self.history, self.digest = [], ''                           # history: {'name','args','result','step'} or {'user': text}
         self.step, self.started, self.active = 0, time.time(), 0.0
-        self.surface, self.desktop.real = self.browser, False
+        self.surface, self.desktop.real = self.nothing, False
         self.hints, self.dead, self.states = [], {}, {}
         self.stale = self.rethinks = self.since_step = 0
         self.show_picture, self.last_url, self.private, self.status, self.presses = True, None, False, 'idle', 0
-        self.path = None
+        self.path = self.compacting = None                           # compacting: the user asked for it (/compact), with this focus
 
     # ── saving ──
     FIELDS = ('goal', 'done_when', 'plan', 'notes', 'extra', 'history', 'digest', 'step', 'active', 'status', 'past', 'presses')
@@ -164,10 +183,7 @@ class Agent:
         self.path = Path(path)
         self.hints.append('This task was interrupted and is now resumed. Check the current screen before going on.')
         if (d.get('url') or '').startswith('http'):
-            try:
-                await self.browser.open_url(d['url'], bool(d.get('private')))
-            except ToolError as e:
-                self.hints.append(f'Could not reopen the last page: {e}')
+            self.hints.append(f'The browser showed {d["url"]}' + (' in incognito' if d.get('private') else '') + '. Open that again if the task still needs it.')
 
     # ── the user ──
     @property
@@ -184,17 +200,35 @@ class Agent:
         if self.busy:
             self.inbox.append(text)
             return
-        resume = GO_ON.match(text) and self.goal and self.status not in ('done', 'chat')
-        self.task = asyncio.create_task(self._guarded(None if resume else text))
+        self.task = asyncio.create_task(self._guarded(self.take(text)))
+
+    def take(self, text):
+        """Work on what the user typed: go on with the task, or start a new one."""
+        return self.run(None if GO_ON.match(text) and self.goal and self.status not in ('done', 'chat') else text)
+
+    def ask_compact(self, focus=''):
+        """/compact, at any time. focus: what the summary should pay attention to. Returns what to tell the user."""
+        if self.busy:
+            self.compacting = focus
+            return 'It will compact after the current action.'
+        if not self.history or self.status in ('done', 'chat', 'idle'):
+            return 'Nothing to compact: no task is open, and a new one starts with an empty context.'
+        self.task = asyncio.create_task(self._guarded(self.compact_now(focus)))
+        return ''
+
+    async def compact_now(self, focus):
+        await self.try_compact(focus)
+        if self.inbox:                                               # typed in the meantime
+            await self.take(self.inbox.pop(0))
 
     def stop(self):
         if self.busy:
             self.task.cancel()
 
-    async def _guarded(self, text):
+    async def _guarded(self, work):
         t0 = time.time()
         try:
-            await self.run(text)
+            await work
         except asyncio.CancelledError:
             self.status = 'stopped'
             self.emit('stopped')
@@ -281,7 +315,8 @@ class Agent:
             if self.plan_text() != plan:
                 attention.append('The plan now:\n' + self.plan_text())
             self.told = self.plan_text()
-            goal = f'Finished when: {self.done_when}. Is that so now? Then call done. If not, do the next action.'
+            most = getattr(self.engine, 'burst', 1)
+            goal = f'Finished when: {self.done_when}. Is that so now? Then call done. If not, do ' + ('the next action.' if most == 1 else f'the next actions: all that are already clear from this screen, up to {most}.')
             try:
                 r = await self.engine.act(self.opening, LIVE_TOOLS, f'{screen["head"]}\n{screen["text"][:9000] or "(no text)"}', screen['b64'], getattr(self, 'answers', None),
                                           '\n'.join(attention), goal=goal, think=self.stale > 0, waiting=lambda: bool(self.inbox), on_think=lambda s: self.emit('think', text=s))
@@ -307,6 +342,7 @@ Today is {time.strftime('%A %d %B %Y')}.
 {past}
 New message from the user: {text}
 
+At the start nothing is open. Name the browser in a step only if the task needs a website; something in an installed app is done in that app.
 The agent has direct tools for: web search and pages, reading a whole page, clicking and typing, saving and reading text files (no editor needed), and notes.
 
 Give:
@@ -374,7 +410,6 @@ Give:
         self.save()
         self.log(kind='start', goal=self.goal, done_when=self.done_when, plan=[s['text'] for s in self.plan])
         self.emit('plan')
-        await self.browser.start()
         before = await self.look()
         while True:
             while self.inbox:
@@ -413,7 +448,7 @@ Give:
             self.step += 1
             self.since_step += 1
             if not call or call['name'] not in NEEDED or call['args'] is None:
-                self.hints.append('Your last reply was not a valid tool call. Call exactly one tool with all its parameters.')
+                self.hints.append('Your last reply was not a valid tool call. Give every call all its parameters.')
                 self.log(kind='invalid', raw=str(r)[:500])
                 self.stale += 1
                 stop = 'the call before it was not valid'
@@ -462,7 +497,7 @@ Give:
         if name not in IN_BURST:
             return 'the screen has changed'
         try:
-            return '' if name in QUIET or await self.surface.seen() else 'another page or window has come up'
+            return '' if name in QUIET or await self.surface.same_page() else 'another page or window has come up'
         except ToolError:
             return 'the screen has changed'
 
@@ -476,14 +511,16 @@ Give:
         try:
             return await self.surface.look()
         except ToolError as e:
-            if self.surface is self.browser:                         # closed or crashed: open it again and carry on
-                self.hints.append(f'The browser had a problem ({short(e, 100)}) and was opened again.')
-                await self.browser.start()
+            if self.surface is self.browser and not self.browser.is_open:
+                page = f' The page was {self.last_url}' if (self.last_url or '').startswith('http') else ''
+                self.hints.append(f'The browser was closed.{page} Open it again only if the task still needs it.')
+                self.surface = self.nothing
+                return await self.surface.look()
+            if self.surface is self.browser:                         # the page crashed: load it again
+                self.hints.append(f'The page had a problem ({short(e, 100)}) and was loaded again.')
                 if (self.last_url or '').startswith('http'):
-                    try:
+                    with contextlib.suppress(ToolError):
                         await self.browser.open_url(self.last_url, self.private)
-                    except ToolError:
-                        pass
                 return await self.browser.look()
             self.hints.append(f'The app could not be read: {e}')
             return {'head': 'DESKTOP: no readable window', 'text': '', 'url': 'app:none', 'visual': False, 'b64': None, 'thumb': None}
@@ -583,7 +620,7 @@ Say what the problem is, a clearly different approach (another control, another 
         self.emit('plan')
         self.emit('answer', text=result)
 
-    async def compact(self):
+    async def compact(self, focus=''):
         """Replaces old history with a summary (compaction.py). Plan and notes are kept outside of it and lose nothing."""
         window = getattr(self.engine, 'context', CONTEXT)
         parts = compaction.prepare(self.history, self.engine.used, window)
@@ -599,7 +636,7 @@ Say what the problem is, a clearly different approach (another control, another 
             return r['text']
         before, used = len(self.history), self.engine.used
         context = [f'The task, kept word for word beside the summary: {self.request()}', 'Notes, kept beside the summary: ' + ('; '.join(self.notes) or 'none')]
-        self.digest = await compaction.compact(complete, parts, window, self.digest, FOCUS, context)
+        self.digest = await compaction.compact(complete, parts, window, self.digest, FOCUS + (f' The user asks to pay attention to: {focus}' if focus else ''), context)
         self.history = parts[2]
         if self.live:                                                # the next action opens a fresh session with the summary
             await self.engine.end()
@@ -609,22 +646,39 @@ Say what the problem is, a clearly different approach (another control, another 
 
     async def compact_if_full(self):
         used, window = max(self.engine.used, sum(map(compaction.tokens, self.history))), getattr(self.engine, 'context', CONTEXT)
-        if not compaction.should_compact(used, window):
-            return
+        asked, self.compacting = self.compacting, None
+        if asked is not None or compaction.should_compact(used, window):
+            await self.try_compact(asked)
+
+    async def try_compact(self, asked=None):
+        """asked: the focus the user gave with /compact, None when the context is full."""
+        before = len(self.history)
         try:
-            await self.compact()
+            done = await self.compact(asked or '')
+            if asked is not None:
+                self.emit('compacted', text=f'Compacted: the {before - len(self.history)} oldest of {before} entries are now a summary.' if done else 'Nothing to compact yet: there are only recent steps, and those are kept.')
         except (EngineError, ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError, WebSocketException) as e:    # there is still room for the next answer; tried again after the next step
             self.log(kind='compact', error=repr(e))
-            self.emit('status', text='could not summarise the earlier steps, trying again after the next one')
+            if asked is None:
+                self.emit('status', text='could not summarise the earlier steps, trying again after the next one')
+            else:
+                self.emit('compacted', text='The earlier steps could not be summarised. Nothing was lost; try /compact again.')
 
     # Each do_* returns a short result for the history, or raises ToolError.
-    async def do_search_web(self, a):
+    def web(self):
+        """For what needs the browser: it does not open by the way, only when the model decides that (open_url, open_app "Chrome")."""
+        if not self.browser.is_open:
+            raise ToolError('the browser is not open. Only if the task needs a website, open it first with open_app "Chrome", or open_url with an address you know')
         self.surface = self.browser
+
+    async def do_search_web(self, a):
+        self.web()
         return await self.browser.search(str(a['query']), bool(a.get('incognito')))
 
     async def do_open_url(self, a):
+        r = await self.browser.open_url(str(a['url']), bool(a.get('incognito')))
         self.surface = self.browser
-        return await self.browser.open_url(str(a['url']), bool(a.get('incognito')))
+        return r
 
     async def allow(self, label, words):
         """Asks the user before something that cannot be undone and that the request does not cover."""
@@ -691,11 +745,11 @@ Say what the problem is, a clearly different approach (another control, another 
         return await self.surface.scroll(a['direction'], min(10, max(0.2, float(a.get('pages') or 1))))
 
     async def do_go_back(self, a):
-        self.surface = self.browser
+        self.web()
         return await self.browser.back()
 
     async def do_switch_tab(self, a):
-        self.surface = self.browser
+        self.web()
         return await self.browser.tab(int(a['number']), bool(a.get('close')))
 
     async def do_answer_dialog(self, a):
@@ -740,6 +794,10 @@ Say what the problem is, a clearly different approach (another control, another 
         return f'waited {s} s'
 
     async def do_open_app(self, a):
+        if re.fullmatch(r'\s*((google )?chrome|(the |your |web )*browser)\s*', str(a['name']), re.I):      # the agent's own, never the user's
+            await self.browser.start()
+            self.surface = self.browser
+            return 'opened your browser'
         if 'private apps' in self.rules.ask and PRIVATE_APPS.search(str(a['name'])) and not PRIVATE_APPS.search(self.request()):
             answer = await self.ask(f'May I open {a["name"]}? You did not mention it. (yes / no)', 'confirm')
             if not re.match(r'\s*(y|yes|ok|okay|sure|go ahead)\b', answer, re.I):
@@ -766,7 +824,7 @@ Say what the problem is, a clearly different approach (another control, another 
         return 'the real mouse and keyboard are now used'
 
     async def do_use_browser(self, a):
-        self.surface = self.browser
+        self.web()
         return 'the browser is shown'
 
     async def do_note(self, a):

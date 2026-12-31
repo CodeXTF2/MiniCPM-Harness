@@ -25,7 +25,7 @@ class Screen:
 async def main():
     root = DATA / 'bench/handover'
     s, e, seen = Screen(), duplex.LiveEngine(args=['--context', '24576']), []            # summarises above 8192 tokens, to get several in a minute
-    a = Agent(e, lambda k, **d: seen.append((k, d)), browser=s, desktop=s, root=root)
+    a = Agent(e, lambda k, **d: seen.append((k, d)), browser=s, desktop=s, start=s, root=root)
     await e.ensure(); t0, at, peak = time.time(), None, 0
     a.say('The 2048 game is already open. Make exactly 40 moves that change the board, then stop.')
     while a.busy and time.time() - t0 < 85:

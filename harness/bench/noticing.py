@@ -18,7 +18,7 @@ async def one(e, board, stale, limit=28, goal=GOAL):
     s, seen = Screen(), []
     s.g.g, s.g.score = [r[:] for r in board], 60                     # the score passes 64 before the tile exists
     s.g.text = lambda: f'2048. Score {s.g.score}. Join the tiles, get to 2048! New Game'
-    a = Agent(e, lambda k, **d: seen.append((k, d)), browser=s, desktop=s, root=DATA / 'bench/noticing')
+    a = Agent(e, lambda k, **d: seen.append((k, d)), browser=s, desktop=s, start=s, root=DATA / 'bench/noticing')
     t0, at = time.time(), None
     a.say('The 2048 game is already open. ' + goal)
     while a.busy and time.time() - t0 < limit:

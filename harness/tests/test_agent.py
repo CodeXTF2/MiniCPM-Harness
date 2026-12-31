@@ -35,9 +35,10 @@ class Screen:
     kind, dialog = 'browser', None
     def __init__(self): self.n, self.moves, self.label, self.done, self.frozen = 0, True, 'button "Next"', [], False
     quick, hurry, same = False, None, True
-    async def seen(self): return self.same
+    async def same_page(self): return self.same
     async def settle(self): pass
-    async def start(self): pass
+    is_open = True
+    async def start(self): self.is_open = True
     async def close(self): pass
     async def look(self):
         return {'head': 'BROWSER: "p" http://x/', 'text': f'screen {self.n}', 'url': 'http://x/', 'visual': False, 'b64': None, 'thumb': Image.new('L', (64, 40), 0)}
@@ -57,7 +58,7 @@ class Desk(Screen):
 
 def make(tmp_path, calls, **kw):
     log = []
-    a = A.Agent(Engine(calls, **kw), lambda k, **d: log.append((k, d)), browser=Screen(), desktop=Desk(), root=tmp_path)
+    a = A.Agent(Engine(calls, **kw), lambda k, **d: log.append((k, d)), browser=(b := Screen()), desktop=Desk(), root=tmp_path, start=b)
     return a, log
 
 
@@ -256,7 +257,7 @@ class LiveFake(Engine):
 
 def live(tmp_path, calls, **kw):
     log = []
-    return A.Agent(LiveFake(calls, **kw), lambda k, **d: log.append((k, d)), browser=Screen(), desktop=Desk(), root=tmp_path), log
+    return A.Agent(LiveFake(calls, **kw), lambda k, **d: log.append((k, d)), browser=(b := Screen()), desktop=Desk(), root=tmp_path, start=b), log
 
 
 async def test_live_acts_until_done_then_nothing(tmp_path):
@@ -294,7 +295,7 @@ async def test_no_thinking_reaches_the_live_model(monkeypatch):
         async def say(self, text): pass
         async def result(self, call, text): pass
         async def close(self): pass
-        async def beat(self, picture, require, calls=1):
+        async def beat(self, picture, require, calls=1, tiles=1):
             beats.append(require)
             if require == 2 or len(beats) > 50: yield {'type': 'response.tool_call.done', 'tool_call_id': 'c', 'call': {'name': 'wait', 'arguments': {'complete': True}}}
     monkeypatch.setattr(D, 'Live', Session)
@@ -451,3 +452,87 @@ async def test_burst_cannot_end_the_task_unseen(tmp_path):
     a, log = bursting(tmp_path, [('click', {'id': 1}), ('done', {'result': 'early'})])
     await go(a, 'do it')
     assert [d['text'] for k, d in log if k == 'answer'] == ['ok'] and 'first see' in a.engine.acts[1]['results']['x1']
+
+
+async def test_burst_in_a_windows_app(tmp_path):
+    """With the real Desktop class; only its helper program is replaced."""
+    from harness.desktop import Desktop
+    d, ops, now = Desktop(), [], {'window': 5}
+    async def raw(op, **args):
+        ops.append(op)
+        w = {'window': now['window'], 'pid': 1, 'exe': 'app.exe', 'title': 'App', 'minimized': False, 'frame': [0, 0, 100, 100]}
+        return {'app': {'name': 'App'}, 'window': w, 'elements': [{'id': 'e1', 'role': 'AXButton', 'title': 'One'}, {'id': 'e2', 'role': 'AXButton', 'title': 'Two'}]} if op == 'observe' else {'image_base64': None, 'screen_frame': [0, 0, 100, 100]} if op == 'bg.shot' else w
+    d.raw, d.window, d.pid = raw, 5, 1
+    await d.look()
+    assert d.seen and await d.same_page()
+    now['window'] = 6                                                # a message box of the app has come up
+    assert not await d.same_page()
+    now['window'], d.window, clicked = 5, 5, []
+    a, log = bursting(tmp_path, [('click', {'id': 1}), ('click', {'id': 2})])
+    async def click(id, *k): clicked.append(id); return 'clicked'
+    async def allow(*k): pass
+    d.click, a.desktop, a.allow = click, d, allow
+    d.quick = True
+    a.nothing = a.surface = d
+    await go(a, 'do it')
+    assert clicked == [1, 2] and a.status == 'done'
+
+
+def unopened(tmp_path, *calls):
+    """As in real use: nothing is open, and the browser notes when it is started."""
+    a, log = live(tmp_path, list(calls) + [('done', {'result': 'ok'})])
+    a.nothing = a.surface = A.Nothing()
+    a.browser.is_open, a.browser.started = False, []
+    async def start(): a.browser.is_open = True; a.browser.started.append(1)
+    a.browser.start = start
+    return a, log
+
+
+async def test_the_browser_opens_only_when_the_model_decides_it(tmp_path):
+    a, log = unopened(tmp_path, ('open_app', {'name': 'Notepad'}), ('click', {'id': 1}))
+    await go(a, 'write something in Notepad')
+    assert a.status == 'done' and a.desktop.done == ['Notepad', 1] and not a.browser.started and not a.browser.done
+    a, log = unopened(tmp_path / 'b', ('click', {'id': 1}), ('search_web', {'query': 'x'}), ('use_browser', {}), ('go_back', {}), ('wait', {}))
+    await go(a, 'do it')
+    results = [d['text'] for k, d in log if k == 'result']
+    assert len(results) == 5 and all(r.startswith('ERROR') and 'open' in r for r in results) and not a.browser.started
+    a, log = unopened(tmp_path / 'c', ('open_app', {'name': 'Chrome'}), ('click', {'id': 1}))
+    await go(a, 'do it')
+    assert a.browser.started == [1] and a.browser.done == [1] and a.desktop.done == []
+
+
+async def test_a_closed_browser_is_not_opened_again_by_itself(tmp_path):
+    def close(): a.browser.is_open = False; a.browser.look = gone; return ('click', {'id': 1})
+    async def gone(): raise ToolError('closed')
+    a, log = unopened(tmp_path, ('open_app', {'name': 'Chrome'}), close, ('note', {'text': 'n'}))
+    await go(a, 'do it')
+    assert a.browser.started == [1] and a.surface is a.nothing and 'The browser was closed. The page was http://x/' in a.engine.acts[2]['attention']
+
+
+async def test_bursts_are_asked_for_everywhere(tmp_path):
+    """Any "one action" left in what the model reads wins over the burst rules."""
+    a, log = live(tmp_path, [[('click', {'id': 1}), ('click', {'id': 2})], ('done', {'result': 'ok'})])
+    a.engine.burst = 3
+    await go(a, 'do it')
+    assert a.browser.done == [1, 2] and all('up to 3' in x['goal'] and 'the next action.' not in x['goal'] for x in a.engine.acts)
+    assert 'exactly one' not in a.engine.acts[0]['opening']
+
+
+async def test_compact_when_the_user_asks(tmp_path):
+    a, log = live(tmp_path, [('click', {'id': i}) for i in range(6)] + [lambda: a.ask_compact('the prices') and ('click', {'id': 7}), ('done', {'result': 'ok'})])
+    a.engine.used = 20000                                            # far from full
+    await go(a, 'do it')
+    assert a.status == 'done' and a.digest == 'SUMMARY' and a.compacting is None
+    assert any(k == 'compacted' and 'summary' in d['text'] for k, d in log)
+    assert 'Nothing to compact' in a.ask_compact()                   # finished
+
+
+async def test_compact_while_stopped_then_go_on(tmp_path):
+    a, log = live(tmp_path, [('click', {'id': i}) for i in range(8)] + [lambda: a.stop() or ('click', {'id': 9}), ('done', {'result': 'ok'})])
+    await go(a, 'do it')
+    assert a.status == 'stopped'
+    a.engine.used = 20000
+    assert a.ask_compact() == ''
+    a.say('continue')                                                # typed while it summarises
+    await asyncio.wait_for(a.task, 5)
+    assert a.digest == 'SUMMARY' and a.status == 'done'

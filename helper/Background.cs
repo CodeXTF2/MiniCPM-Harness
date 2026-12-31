@@ -150,7 +150,7 @@ static partial class Program
                     if (other && Native.IsWindowVisible(h) && !c.Contains("Tray") && !c.StartsWith("Xaml") && !c.Contains("Multitasking") && !c.StartsWith("Windows.UI.Core")) Interlocked.Exchange(ref wantAt, -60000);   // the user has arrived somewhere else
                     return;
                 }
-                if (userFront != IntPtr.Zero && Native.IsWindowVisible(userFront) && userFront != h) { ThreadPool.QueueUserWorkItem(x => Regain(h)); Activate(userFront); }
+                if (userFront != IntPtr.Zero && Native.IsWindowVisible(userFront) && userFront != h) { ThreadPool.QueueUserWorkItem(x => { try { Regain(h); } catch (Exception e) { Log("regain: " + e.Message); } }); Activate(userFront); }
             }
             catch (Exception e) { Log("window event: " + e.Message); }
         }
@@ -224,7 +224,7 @@ static partial class Program
                 while (true)
                 {
                     Native.KBDLL k; lock (held) { if (held.Count == 0) break; k = held.Dequeue(); }
-                    for (int i = 0; i < 60 && Native.GetForegroundWindow() != userFront; i++) { if (i % 6 == 0) Activate(userFront); Thread.Sleep(5); }
+                    try { for (int i = 0; i < 60 && Native.GetForegroundWindow() != userFront; i++) { if (i % 6 == 0) Activate(userFront); Thread.Sleep(5); } } catch (Exception e) { Log("deliver: " + e.Message); }
                     uint fl = ((k.flags & 1) != 0 ? 1u : 0) | ((k.flags & 0x80) != 0 ? 2u : 0);
                     try { Input.Raw(new Native.INPUT { type = 1, u = new Native.UNION { ki = new Native.KEYBDINPUT { vk = (ushort)k.vk, scan = (ushort)k.scan, flags = fl } } }); } catch (CuaError) { }
                     Interlocked.Decrement(ref pending); Interlocked.Increment(ref diverted);
