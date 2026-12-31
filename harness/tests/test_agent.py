@@ -295,7 +295,7 @@ async def test_no_thinking_reaches_the_live_model(monkeypatch):
         async def say(self, text): pass
         async def result(self, call, text): pass
         async def close(self): pass
-        async def beat(self, picture, require, calls=1, tiles=1):
+        async def beat(self, picture, require, calls=1, tiles=1, audio=None):
             beats.append(require)
             if require == 2 or len(beats) > 50: yield {'type': 'response.tool_call.done', 'tool_call_id': 'c', 'call': {'name': 'wait', 'arguments': {'complete': True}}}
     monkeypatch.setattr(D, 'Live', Session)

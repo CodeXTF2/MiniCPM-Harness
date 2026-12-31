@@ -36,6 +36,16 @@ Live mode sends `compressed` pictures by default, about 530 x 370 pixels. `--fra
 
 Type a request, or a correction while it works. Esc stops, `continue` resumes, `/help` lists the commands.
 
+### Voice
+
+`/voice` turns the microphone on or off in live mode. It is off at every start. While it is on, a level meter shows next to the input.
+
+- The model hears you directly, there is no separate speech recognition. Speak a request, a correction during a task, the answer to a question, or "stop".
+- Questions that ask for permission still need a typed `y`.
+- It answers in text, not with a voice.
+- It uses the default input device of Windows, and the model runs all the time while it listens.
+- The sound goes only to the model server, which is another PC if you use `--api`. The server keeps it in its temp folder until the live session ends. If it is killed, files can stay in `%TEMP%\omni_ws_*`.
+
 ## Model server
 
 The harness starts the server itself unless you give it an address.

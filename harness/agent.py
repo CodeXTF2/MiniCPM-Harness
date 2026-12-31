@@ -13,6 +13,7 @@ from .desktop import Desktop
 from .compaction import Overflow
 from .engine import CONTEXT, image_part
 from .rules import Rules
+from .voice import Mic
 from .server import DATA, EngineError
 
 STOP = re.compile(r"^(please |ok |okay )?(stop|halt|cancel|abort|enough|that'?s enough|stop (it|that|now|playing|please|everything))[.! ]*$", re.I)
@@ -69,9 +70,10 @@ def brief(t):
 
 
 LIVE_TOOLS = [brief(t) for t in TOOLS]
-QUIET = ('note', 'step_done', 'replan', 'write_file', 'read_file', 'list_windows')     # leave the screen as it is
+HEARD = brief(tool('heard', 'Take down what the user has just said to you, in their words', {'text': S}, ['text']))      # only with /voice
+QUIET = ('heard', 'note', 'step_done', 'replan', 'write_file', 'read_file', 'list_windows')     # leave the screen as it is
 IN_BURST = ('click', 'click_at', 'type_text', 'press_keys', 'choose_option', 'scroll', 'drag', 'note', 'step_done', 'write_file')   # another action may follow without a look
-NEEDED = {t['function']['name']: t['function']['parameters'] for t in TOOLS}
+NEEDED = {t['function']['name']: t['function']['parameters'] for t in [*TOOLS, HEARD]}
 ON_SCREEN = {'click', 'click_at', 'drag', 'type_text', 'press_keys', 'choose_option', 'scroll', 'go_back'}
 
 # Words on a control -> words in the request that cover it. Anything else is confirmed with the user first.
@@ -129,6 +131,7 @@ class Agent:
         self.browser.quick = self.desktop.quick = self.live
         self.browser.delay = self.desktop.delay = lambda: getattr(engine, 'delay', None)      # can change at any time
         self.inbox, self.asking, self.task = [], None, None
+        self.question = self.ear = self.ear_for = None               # the open question; who listens while no task runs, and for which question
         self.rules = rules or Rules()
         self.browser.never = self.desktop.never = self.rules.never
         self.nothing = start or Nothing()
@@ -193,6 +196,7 @@ class Agent:
     def say(self, text):
         """Everything the user types, at any time."""
         text = text.strip()
+        self.deaf()
         if STOP.match(text):
             return self.stop()
         if self.asking and not self.asking.done():
@@ -213,6 +217,7 @@ class Agent:
             return 'It will compact after the current action.'
         if not self.history or self.status in ('done', 'chat', 'idle'):
             return 'Nothing to compact: no task is open, and a new one starts with an empty context.'
+        self.deaf()
         self.task = asyncio.create_task(self._guarded(self.compact_now(focus)))
         return ''
 
@@ -224,6 +229,50 @@ class Agent:
     def stop(self):
         if self.busy:
             self.task.cancel()
+
+    # ── voice ──
+    # During a task the model hears the user in every beat (duplex.act). In between, and while it waits for an answer, a small session listens.
+    @property
+    def mic(self): return getattr(self.engine, 'mic', None)
+
+    def voice(self, on):
+        """Starts or stops the microphone. Raises OSError when there is none."""
+        if on and not self.mic:
+            self.engine.mic = Mic()
+        elif not on and self.mic:
+            mic, self.engine.mic = self.mic, None
+            self.deaf()
+            mic.close()
+
+    def hark(self, may=True):
+        """Makes sure that somebody listens when nobody does. The window calls it all the time. may: False while something is loading."""
+        if self.mic and not self.mic.alive:
+            self.voice(False)
+            self.emit('voice', text='The microphone stopped. Voice is off.')
+        # Permission is given by typing only: a voice in a video must not be able to give it.
+        asked = self.question if self.asking and not self.asking.done() and self.question[0] == 'ask' else None
+        want = bool(may and self.mic and (asked or not self.busy))
+        if self.ear and (not want or self.ear.done() or self.ear_for is not asked):
+            self.deaf()
+        if want and not self.ear:
+            self.ear_for, self.ear = asked, asyncio.create_task(self._listen(asked[1] if asked else ''))
+
+    def deaf(self):
+        ear, self.ear = self.ear, None
+        if ear:
+            ear.cancel()
+
+    async def _listen(self, question):
+        try:
+            text = await self.engine.listen(self.mic, question)
+        except (EngineError, OSError, asyncio.TimeoutError, WebSocketException) as e:
+            self.ear = None
+            self.voice(False)
+            return self.emit('voice', text=f'Voice is off, the model could not listen: {e}')
+        self.ear = None                                              # say() must not stop this very task
+        if text:
+            self.emit('heard', text=text)
+            self.say(text)
 
     async def _guarded(self, work):
         t0 = time.time()
@@ -251,7 +300,7 @@ class Agent:
             self.emit('idle')
 
     async def ask(self, question, kind='ask'):
-        self.asking = asyncio.get_running_loop().create_future()
+        self.asking, self.question = asyncio.get_running_loop().create_future(), (kind, question)
         self.emit(kind, text=question)
         try:
             return await self.asking
@@ -318,9 +367,11 @@ class Agent:
             most = getattr(self.engine, 'burst', 1)
             goal = f'Finished when: {self.done_when}. Is that so now? Then call done. If not, do ' + ('the next action.' if most == 1 else f'the next actions: all that are already clear from this screen, up to {most}.')
             try:
-                r = await self.engine.act(self.opening, LIVE_TOOLS, f'{screen["head"]}\n{screen["text"][:9000] or "(no text)"}', screen['b64'], getattr(self, 'answers', None),
+                r = await self.engine.act(self.opening, [*LIVE_TOOLS, HEARD] if self.mic else LIVE_TOOLS, f'{screen["head"]}\n{screen["text"][:9000] or "(no text)"}', screen['b64'], getattr(self, 'answers', None),
                                           '\n'.join(attention), goal=goal, think=self.stale > 0, waiting=lambda: bool(self.inbox), on_think=lambda s: self.emit('think', text=s))
                 self.emit('thought', text=r['think'].strip())
+                if self.mic and r['text'].strip():
+                    self.emit('said', text=r['text'].strip())
                 if not r['calls'] and self.inbox:
                     raise Interrupted
                 return r
@@ -549,7 +600,7 @@ Give:
         events = self.surface.take_events()
         if events:
             result += '. ' + '; '.join(dict.fromkeys(events))
-        if name in ('note', 'replan', 'write_file', 'read_file', 'list_windows'):
+        if name in ('heard', 'note', 'replan', 'write_file', 'read_file', 'list_windows'):
             self.stale += 1 if self.history and self.history[-1].get('name') == name and name != 'write_file' else 0
             return result
         if name == 'step_done':
@@ -827,6 +878,15 @@ Say what the problem is, a clearly different approach (another control, another 
         self.web()
         return 'the browser is shown'
 
+    async def do_heard(self, a):
+        text = str(a['text']).strip()
+        if STOP.match(text):
+            self.stop()
+            return 'stopping'
+        if text:
+            self.hear(text)
+        return 'noted'
+
     async def do_note(self, a):
         t = str(a['text']).strip()
         if t in self.notes:
@@ -889,6 +949,10 @@ Say what the problem is, a clearly different approach (another control, another 
         return f'The user answered: {answer}'
 
     async def close(self):
+        ear = self.ear
+        self.voice(False)
+        if ear:
+            await asyncio.gather(ear, return_exceptions=True)        # its session ends, and the server deletes its recordings
         self.stop()
         if self.task:
             await asyncio.gather(self.task, return_exceptions=True)

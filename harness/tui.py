@@ -3,7 +3,7 @@
 Everything the agent emits goes into a list that is drawn 15 times a second. That keeps fast streaming cheap, keeps the
 order, works before the window is up, and a drawing problem can never break the agent's own work.
 """
-import asyncio, ctypes, re, time
+import asyncio, ctypes, math, re, time
 from collections import deque
 from markdown_it import MarkdownIt
 from rich.cells import cell_len
@@ -20,11 +20,13 @@ from textual.widgets import Markdown, Static, TextArea
 from .agent import STOP, short
 from .engine import CONTEXT
 from .options import burst, delay, frames
+from .voice import QUIET
 
 TITLE = 'MiniCPM Agent'                                              # the desktop helper finds our own window by this title
 MAX_ITEMS = 500
 FG, DIM, FAINT, ACCENT, GREEN, YELLOW, RED = '#d8dae0', '#8d929c', '#5c616b', '#7aa2f7', '#8fbf7f', '#e0b050', '#e57373'
 CONSOLE = Console(width=80)                                          # Rich wants one for wrapping; nothing is printed on it
+WAVE = '▁▂▃▄▅▆▇█'
 SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
 HELP = """Type what you want done, in your own words. You can also type while the agent works.
@@ -39,6 +41,7 @@ HELP = """Type what you want done, in your own words. You can also type while th
 /delay      live mode: seconds between an action and the next look, such as /delay 0.5; /delay auto
 /burst      live mode: up to so many actions from one look, and the seconds between them, such as /burst 3 0.2
 /frames     live mode: /frames hd for detailed pictures, /frames compressed for speed
+/voice      live mode: talk to it, on or off. A small level meter shows that the microphone is on
 /quit       close (or press Ctrl+C twice)
 
 Ctrl+T      show or hide the full thoughts
@@ -87,6 +90,7 @@ LABELS = {
     'list_windows': lambda a, q: 'List the open windows',
     'use_real_mouse': lambda a, q: 'Ask to use your mouse and keyboard',
     'use_browser': lambda a, q: 'Go back to the browser',
+    'heard': lambda a, q: f'You said {q(a["text"])}',
     'note': lambda a, q: f'Note {q(a["text"])}',
     'step_done': lambda a, q: f'Step {a["step"]} is done: {q(a["result"])[1:-1]}',
     'replan': lambda a, q: 'Change the plan',
@@ -249,6 +253,7 @@ class Tui(App):
     #mark {{ width: 2; color: {DIM}; }}
     #prompt {{ height: auto; max-height: 6; padding: 0; background: transparent; scrollbar-size-vertical: 1; }}
     #prompt .text-area--placeholder {{ color: {DIM}; }}
+    #meter {{ width: 20; display: none; }}
     #bar {{ height: 1; margin: 0 2; }}
     """
     BINDINGS = [Binding(k, a, show=False, priority=True) for k, a in (
@@ -276,12 +281,14 @@ class Tui(App):
         self.chat = VerticalScroll(id='chat', can_focus=False)
         self.plan = Block(self.draw_plan, id='plan')
         self.prompt = Prompt(id='prompt')
+        self.meter = Block(self.draw_meter, id='meter')
         self.bar = Block(self.draw_bar, id='bar')
         yield self.chat
         yield self.plan
         with Horizontal(id='box'):
             yield Static('>', id='mark')
             yield self.prompt
+            yield self.meter
         yield self.bar
 
     def on_mount(self):
@@ -319,6 +326,7 @@ class Tui(App):
             elif self.agent.inbox and not self.agent.busy:           # came in too late for the task that just ended
                 texts, self.agent.inbox[:] = list(self.agent.inbox), []
                 self.agent.say('\n'.join(texts))
+        self.agent.hark(not self.holding)
         self.refresh_frame()
 
     def refresh_frame(self):
@@ -333,14 +341,19 @@ class Tui(App):
             self.plan_shown = plan
             self.plan.display = bool(plan[0])
             self.plan.refresh(layout=True)
-        mode = self.kind if self.waiting else 'hold' if self.holding else 'busy' if busy else 'idle'
+        mode = self.kind if self.waiting else 'hold' if self.holding else 'busy' if busy else 'voice' if self.agent.mic else 'idle'
         if mode != self.mode:
             self.mode = mode
             self.query_one('#box').set_class(self.waiting, 'waiting')
             self.prompt.placeholder = Content({
                 'confirm': 'The agent waits for you: y / n', 'ask': 'The agent waits for your answer',
                 'hold': 'Say what you want done. It starts when loading is finished', 'busy': 'Add or correct something. Esc stops',
-                'idle': 'Say what you want done'}[mode])
+                'voice': 'Speak or type what you want done', 'idle': 'Say what you want done'}[mode])
+        if self.meter.display != bool(self.agent.mic):
+            self.meter.display = bool(self.agent.mic)
+        if self.agent.mic:
+            self.meter.styles.width = 20 if self.size.width >= 60 else 9
+            self.meter.refresh()
         self.bar.refresh()
 
     @property
@@ -391,6 +404,10 @@ class Tui(App):
             head = Text('The agent asks for your permission' if kind == 'confirm' else 'The agent has a question', f'bold {YELLOW}')
             foot = [Text('Type y or n', DIM)] if kind == 'confirm' else []
             self.add(Block(lambda w: [head] + lines(text, w) + foot, classes='question'))
+        elif kind == 'heard':
+            self.add(Line(text, '> ', FG, 12, classes='user'))
+        elif kind == 'said':
+            self.add(Line(text, '', FG, classes='gap'))
         elif kind == 'answer':
             self.end_action()
             self.add(answer(text))
@@ -465,6 +482,15 @@ class Tui(App):
             l.truncate(width, overflow='ellipsis')
         return out
 
+    def draw_meter(self, width):
+        """The last moments of the microphone: a dot, and a bar for each 50 ms."""
+        if not self.agent.mic:
+            return [Text('')]
+        out = Text(' ● ', RED)
+        for level in list(self.agent.mic.levels)[-max(1, width - 3):]:
+            out.append(WAVE[max(0, min(7, int((20 * math.log10(level + 1e-6) + 52) / 5)))], GREEN if level >= QUIET else FAINT)     # -52 to -12 dB
+        return [out]
+
     def draw_bar(self, width):
         a, now = self.agent, time.monotonic()
         busy = a.busy or self.holding
@@ -497,7 +523,7 @@ class Tui(App):
         if text.startswith('/'):
             name, _, rest = text[1:].partition(' ')
             command = {'help': self.cmd_help, 'stop': self.cmd_stop, 'new': self.cmd_new, 'resume': self.cmd_resume, 'files': self.cmd_files,
-                       'show': lambda _: self.start_job(self.show_window()), 'compact': self.cmd_compact, 'think': self.cmd_think, 'delay': self.cmd_delay, 'burst': self.cmd_burst, 'frames': self.cmd_frames, 'quit': self.cmd_quit}.get(name.lower())
+                       'show': lambda _: self.start_job(self.show_window()), 'compact': self.cmd_compact, 'voice': self.cmd_voice, 'think': self.cmd_think, 'delay': self.cmd_delay, 'burst': self.cmd_burst, 'frames': self.cmd_frames, 'quit': self.cmd_quit}.get(name.lower())
             self.add(Line(text, '> ', FG, classes='user'))
             return command(rest.strip()) if command else self.say_line(f'There is no command /{name}. /help shows all commands.', YELLOW)
         if not text:
@@ -627,6 +653,18 @@ class Tui(App):
             except ValueError as e:
                 return self.say_line(str(e), YELLOW)
         self.say_line('Frames: hd. The model sees more detail, but each step takes longer.' if engine.frames == 'hd' else 'Frames: compressed. Fast, but small things in pictures are hard to see.')
+
+    def cmd_voice(self, which):
+        if not getattr(self.agent.engine, 'live', False):
+            return self.say_line('Voice is only for live mode, not for --turn.', YELLOW)
+        if which.lower() not in ('', 'on', 'off'):
+            return self.say_line('Use /voice on or /voice off.', YELLOW)
+        on = which.lower() == 'on' if which else not self.agent.mic
+        try:
+            self.agent.voice(on)
+        except OSError as e:
+            return self.say_line(f'Voice is not possible: {e}', YELLOW)
+        self.say_line(f'Voice is on: {self.agent.mic.name}. Permission questions still need a typed y.' if on else 'Voice is off.')
 
     def cmd_compact(self, focus):
         if self.held or self.job and not self.job.done():
