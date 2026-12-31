@@ -25,8 +25,6 @@ Then build the model server, using the official llama.cpp-omni or [my optimized 
 
 Type a request, or a correction while it works. Esc stops, `continue` resumes, `/help` lists the commands.
 
-Ask for incognito to have it browse in a Chrome incognito window. Cookies and sign-ins are gone once its last tab is closed, but the session files in `harness-data` still record the pages.
-
 ## Model server
 
 The harness starts the server itself unless you give it an address.
