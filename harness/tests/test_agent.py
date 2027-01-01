@@ -248,11 +248,16 @@ class LiveFake(Engine):
     """The live engine: act() instead of chat()."""
     live, context, burst, burst_delay = True, 32768, 1, 0.2
     def __init__(self, calls, **kw): super().__init__(calls, **kw); self.acts, self.ended, self.fail = [], 0, 0
+    cold, asked = False, None
     async def end(self): self.ended += 1
-    async def act(self, opening, tools, screen, picture, results=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
+    async def act(self, opening, tools, screen, picture, results=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None, tool='', whole=False):
         await asyncio.sleep(0)
+        if 'NEW REQUEST' in attention:                               # the plan is made in the same session, before the first action
+            p = self.plan or {'kind': 'order', 'text': 't', 'finished_when': 'all is done', 'steps': ['one', 'two']}
+            self.asked = attention
+            return {'think': '', 'text': '', 'calls': [{'id': 'h', 'name': 'heard', 'args': p}]}
         if self.fail: self.fail -= 1; raise A.EngineError('gone')
-        self.acts.append({'opening': opening(), 'result': '\n'.join((results or {}).values()), 'results': results, 'attention': attention, 'think': think, 'goal': goal})
+        self.acts.append({'opening': opening(), 'result': '\n'.join((results or {}).values()), 'results': results, 'attention': attention, 'think': think, 'goal': goal, 'tool': tool, 'whole': whole})
         c = self.calls.pop(0) if self.calls else None
         if callable(c): c = c()
         return {'think': '', 'text': '', 'calls': [{'id': f'x{i}', 'name': x[0], 'args': x[1]} for i, x in enumerate(c if isinstance(c, list) else [c])] if c else []}
@@ -279,6 +284,24 @@ async def test_live_hears_the_user_and_survives_an_engine_error(tmp_path):
     assert 'only left' in a.engine.acts[1]['attention']
 
 
+async def test_a_question_is_answered_without_a_task_and_a_request_keeps_its_plan(tmp_path):
+    a, log = live(tmp_path, [], plan={'text': 'hi', 'kind': 'question', 'reply': 'Hello!', 'steps': []})
+    await go(a, 'hi')
+    assert a.status == 'chat' and a.engine.acts == [] and ('answer', {'text': 'Hello!'}) in log and 'hi' in a.engine.asked
+    a.engine.plan = {'kind': 'order', 'reply': 'On it.', 'steps': ['look'], 'finished_when': 'seen'}
+    a.engine.calls = [('done', {'result': 'ok'})]
+    await go(a, 'look at it')
+    assert a.status == 'done' and ('said', {'text': 'On it.'}) in log and [s['text'] for s in a.plan] == ['look'] and 'Finished when: seen' in a.engine.acts[0]['goal']
+
+
+async def test_live_finds_another_way_in_the_same_session(tmp_path):
+    a, log = live(tmp_path, [('click', {'id': 1})] * 6 + [('replan', {'steps': ['another way']}), ('done', {'result': 'ok'})])
+    a.browser.moves = False
+    await go(a, 'x')
+    tools = [x['tool'] for x in a.engine.acts]
+    assert tools.count('replan') == 1 and a.engine.prompts == [] and a.engine.ended == 0 and [s['text'] for s in a.plan] == ['another way']
+
+
 async def test_live_thinks_only_when_stuck(tmp_path):
     a, log = live(tmp_path, [('click', {'id': 1}), ('click', {'id': 1}), ('done', {'result': 'ok'})])
     a.browser.moves = False
@@ -292,13 +315,13 @@ async def test_no_thinking_reaches_the_live_model(monkeypatch):
     from harness import duplex as D
     beats, opened = [], []
     class Session:
-        used = 0
+        used, alive = 0, True
         def __init__(self, server): pass
         async def open(self, system, tools, budget=0): opened.append(system)
         async def say(self, text): pass
         async def result(self, call, text): pass
         async def close(self): pass
-        async def beat(self, picture, require, calls=1, tiles=1, audio=None):
+        async def beat(self, picture, require, calls=1, tiles=1, audio=None, silent=False, tool=''):
             beats.append(require)
             if require == 2 or len(beats) > 50: yield {'type': 'response.tool_call.done', 'tool_call_id': 'c', 'call': {'name': 'wait', 'arguments': {'complete': True}}}
     monkeypatch.setattr(D, 'Live', Session)
@@ -425,7 +448,7 @@ async def test_burst_up_to_the_limit_from_one_look(tmp_path):
     async def noted(id, *k): hurry.append(a.browser.hurry); return await click(id, *k)
     a.browser.look, a.browser.click = counted, noted
     await go(a, 'do it')
-    assert a.browser.done == [1, ['up'], 3, 5] and looks == [0, 3, 4]        # fewer than the limit is fine too
+    assert a.browser.done == [1, ['up'], 3, 5] and looks == [0, 0, 3, 4]     # fewer than the limit is fine too
     assert hurry == [0.2, None, None] and a.browser.hurry is None            # only between the actions of a burst
     assert a.engine.acts[1]['results']['x3'].startswith('Not done: at most 3')
 
@@ -521,7 +544,7 @@ async def test_windows_that_are_already_open_can_be_used(tmp_path):
     a.desktop.shown = [window(70, 'Editor', 'a.txt'), window(80, 'Editor', 'b.txt')]
     await go(a, 'what does b.txt say?')
     assert a.status == 'done' and a.desktop.done == [80, 1] and not a.browser.started       # the second window of the same app
-    assert '[2] Editor: "b.txt"' in a.engine.prompts[0]              # the planner knows them
+    assert '[2] Editor: "b.txt"' in a.engine.asked                  # it knows them when it plans
 
 
 async def test_window_numbers_stay_and_a_closed_window_is_not_replaced(tmp_path):

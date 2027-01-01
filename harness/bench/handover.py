@@ -3,6 +3,7 @@ import asyncio, base64, io, json, shutil, time
 from PIL import Image
 from .. import duplex
 from ..agent import Agent
+from ..browser import ToolError
 from ..server import DATA
 from .worlds import Game
 
@@ -14,6 +15,11 @@ class Screen:
     async def start(self): pass
     async def close(self): pass
     async def rest(self): pass
+    async def pause(self, n): await asyncio.sleep(0.3)
+    def __getattr__(self, name):                                     # what this screen cannot do is refused, like by a real one
+        if name not in ('click', 'click_at', 'type', 'drag', 'scroll', 'read', 'find', 'answer_dialog', 'open_url', 'search', 'back', 'tab', 'choose'): raise AttributeError(name)
+        async def refuse(*a, **kw): raise ToolError('this does not work here: it is a game for the arrow keys')
+        return refuse
     def take_events(self): return []
     async def look(self):
         b = self.g.picture(); im = Image.open(io.BytesIO(base64.b64decode(b))).convert('L').resize((64, 40))

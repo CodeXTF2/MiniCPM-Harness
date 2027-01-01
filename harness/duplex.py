@@ -4,7 +4,7 @@ import websockets
 from PIL import Image
 from . import compaction
 from .server import EngineError, Server
-from .voice import QUIET
+from .view import HOW, View
 
 SILENCE = base64.b64encode(bytes(64000)).decode()                    # one second, 16 kHz float
 
@@ -14,7 +14,7 @@ class Live:
     PATIENCE = 60                                                    # seconds without a word from the server
     FREE = 15                                                        # seconds until an ended session is surely gone
 
-    def __init__(self, server): self.e, self.n, self.used = server, 0, 0
+    def __init__(self, server): self.e, self.n, self.used, self.ws = server, 0, 0, None
 
     async def open(self, system, tools, budget=45, greedy=False, mode='omni'):
         """The server has room for one session and needs a moment to free the last one, so this waits for it."""
@@ -29,7 +29,7 @@ class Live:
             await asyncio.sleep(0.25)
 
     async def _open(self, system, tools, budget, greedy, mode):
-        self.ws = await websockets.connect('ws' + self.e.url.removeprefix('http') + '/backend', max_size=2**26, proxy=None, additional_headers=self.e.headers)
+        self.ws = await websockets.connect('ws' + self.e.url.removeprefix('http') + '/backend', max_size=2**26, max_queue=None, proxy=None, additional_headers=self.e.headers)
         await self.send({'type': 'session.init', 'payload': {
             'protocol_version': '5', 'input_mode': mode, 'mode': 'full_duplex', 'fc_duplex': True, 'generate_audio': False, 'use_tts': False,
             'system': {'segments': [{'kind': 'text', 'text': system}], 'tools': tools},
@@ -47,19 +47,24 @@ class Live:
     async def say(self, text): await self.send({'type': 'standalone_event', 'content': text, 'event_id': f'typed-{self.n}'})
     async def result(self, call_id, text): await self.send({'type': 'tool_result', 'tool_call_id': call_id, 'content': text})
 
-    async def beat(self, picture, require=0, calls=1, tiles=1, audio=None):
+    async def beat(self, picture, require=0, calls=1, tiles=1, audio=None, silent=False, tool=''):
         """calls: how many the model may make at most. It can always make fewer. tiles: the picture is cut into so many at most, for more detail.
-        audio: a second of sound, else silence. No picture: only in a session with mode 'audio'."""
+        audio: a second of sound, else silence. No picture: only in a session with mode 'audio'.
+        silent: it says nothing aloud, but hears and acts. tool: it has to call this one now."""
         self.n += 1
-        await self.send({'type': 'input.append', 'input': {'input_id': f'u{self.n}', 'audio_base64': audio or SILENCE, 'sample_rate': 16000, 'video_frames': [picture] if picture else [], 'max_slice_nums': tiles, 'hints': {'require_action': require, 'max_calls': calls, 'single_call': calls == 1}}})
+        await self.send({'type': 'input.append', 'input': {'input_id': f'u{self.n}', 'audio_base64': audio or SILENCE, 'sample_rate': 16000, 'video_frames': [picture] if picture else [], 'max_slice_nums': tiles, 'hints': {'require_action': require, 'max_calls': calls, 'single_call': calls == 1, 'force_listen': silent, 'require_tool': tool}}})
         while True:
             m = await self.get()
             self.used = (m.get('metrics') or m).get('kv_cache_length') or self.used
             yield m
             if m['type'] == 'response.unit.committed': return
 
+    @property
+    def alive(self): return self.ws.state is websockets.State.OPEN
+
     async def close(self):
-        await self.ws.close()
+        if self.ws:
+            await self.ws.close()
 
 
 async def ask(engine, prompt, schema, picture=None, budget=700, thinking=True, tiles=1):
@@ -99,11 +104,10 @@ NO_THINK = 'Act at once. If the screen shows that "Finished when" is reached, th
 
 VOICE = '''
 
-You also hear the user live. What they say to you counts like a typed message. When they have finished saying something to you, such as a correction, an addition or that you should stop, call heard with their words before you do anything else. Ignore noise, music, videos and talk with other people.
+The user can speak to you live, or write, at any time, also while you work. When they have finished telling or asking you something, call heard and answer them in its reply. Until then go on working.
 '''
-HEAR = '''You are the ears of an agent that does tasks on a Windows PC. You hear the user live. When they have finished telling or asking the agent something, call request with their complete words. Do nothing while nobody speaks, while they are still speaking, when it is only noise, music or a video, or when they talk to someone else. Never answer them yourself.'''
-REQUEST = {'type': 'function', 'function': {'name': 'request', 'description': 'Passes on what the user said to the agent.', 'parameters': {'type': 'object', 'properties': {'text': {'type': 'string', 'description': 'The words of the user'}}, 'required': ['text']}}}
-FRESH = 20000                                                        # tokens after which listening starts over, at the next silence
+SPOKE = 'The user has just stopped speaking. Call heard now, before any other action.'
+FRESH = 30000                                                        # tokens after which a session is opened again when a task has ended
 
 
 class LiveEngine:
@@ -116,12 +120,18 @@ class LiveEngine:
     mic = None                                                       # a voice.Mic while the user can speak to it (/voice)
     def __init__(self, url=None, key=None, args=(), env=None):
         self.server, self.context = Server('live', url, key, args, env), CONTEXT
-        self.session = self.shown = self.setup = None
+        self.session = self.setup = None
+        self.view = View()                                           # the screen as this session knows it
         self.open_calls = []                                         # calls that have no result yet
+        self.making = None                                           # a session that is being opened
+        self.turn = asyncio.Lock()                                   # listening and acting take turns in the one session
         self.last, self.beats, self.opened = {}, 0, 0
 
     @property
     def used(self): return self.session.used if self.session else 0
+
+    @property
+    def cold(self): return self.server.alive and (not self.session or not self.session.alive or self.used > FRESH)
 
     @property
     def tiles(self): return 4 if self.frames == 'hd' else 1          # one tile is about 530 x 370 pixels, four show nearly all of a 1120 pixel screenshot
@@ -154,32 +164,31 @@ class LiveEngine:
 
     async def end(self):
         """Ends the live session. The next act() opens a fresh one from the saved state."""
-        s, self.session, self.open_calls, self.shown = self.session, None, [], None
+        making, self.making = self.making, None
+        if making:
+            making.cancel()
+            await asyncio.gather(making, return_exceptions=True)
+        s, self.session, self.open_calls, self.view = self.session, None, [], View()
         if s:
             await s.close()
             await asyncio.sleep(0.2)                                 # the engine frees the session after the socket
 
-    async def act(self, opening, tools, screen, picture, results=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None):
-        """The next action, or up to `burst` of them. opening() gives the system text for a new session: the task and everything known so far.
+    async def act(self, opening, tools, screen, picture, results=None, attention='', goal='', think=False, waiting=lambda: False, on_think=None, tool='', whole=False):
+        """The next action, or up to `burst` of them. tool: the one it has to call now, such as heard for a typed message. whole: show it the whole screen again. opening() gives the system text for a new session: the task and everything known so far.
         results: what the last calls did, by their id."""
-        setup = (tools, self.thinking, self.burst)                             # a session keeps what it was opened with
-        if self.session and (self.used > compaction.threshold(self.context) or setup != self.setup):
-            await self.end()
-        if not self.session:
-            s = Live(self.server)
-            await s.open(opening() + (RULES if self.burst == 1 else MANY.format(self.burst)) + (NO_THINK if not self.thinking else THINK if self.burst == 1 else THINK_MANY.format(self.burst)) + (VOICE if self.mic else ''), tools, budget=min(1600, 160 * self.burst))       # room for whole actions in one beat; the beat ends with the last one allowed
-            self.session, self.setup = s, setup
-            self.opened += 1
-        s, t0 = self.session, time.time()
-        text = ('CURRENT SCREEN\n' + screen) if screen != self.shown else 'The text on the screen is the same as before.'
-        self.shown = screen
+        async with self.turn:
+            return await self._act(await self.ready(opening, tools), screen, picture, results or {}, attention, goal, think, waiting, on_think, tool, whole)
+
+    async def _act(self, s, screen, picture, results, attention, goal, think, waiting, on_think, tool, whole):
+        t0 = time.time()
+        text = self.view.tell(screen, s.used, whole)
         if attention:
             text += '\n\nATTENTION\n' + attention
         if goal:
             text += '\n\n' + goal
         calls, self.open_calls = self.open_calls, []
         for n, id in enumerate(calls, 1):                            # every call gets its result, the last one together with the new screen
-            await s.result(id, (results or {}).get(id, 'ok') + ('\n' + text if n == len(calls) else ''))
+            await s.result(id, results.get(id, 'ok') + ('\n' + text if n == len(calls) else ''))
         if not calls:
             await s.say(text)
         out = {'think': '', 'text': '', 'calls': [], 'finish': None}
@@ -188,9 +197,14 @@ class LiveEngine:
             while i < 24:
                 mic = self.mic
                 audio = await mic.second() if mic else None
-                behind = bool(audio and mic.behind and late < 60)    # more was said while it was busy: hear all of it before it must act
-                require = 0 if behind else 1 if self.thinking and i < (14 if think else 1) else 2
-                async for m in s.beat(picture or BLANK, require, calls=self.burst, tiles=self.tiles if picture else 1, audio=audio):
+                behind = bool(audio and mic.behind and late < 60)    # more was said while it was busy: hear all of it first
+                speaks = bool(mic and mic.speaking)                 # then it may also just listen
+                require = 0 if behind or speaks else 1 if self.thinking and i < (14 if think else 1) else 2
+                take = bool(mic and mic.spoke and not behind)        # they have finished with this second: what did they mean, and was it for the agent?
+                if take:
+                    mic.spoke -= 1
+                    await s.say(SPOKE)
+                async for m in s.beat(picture or BLANK, require, calls=self.burst, tiles=self.tiles if picture else 1, audio=audio, silent=True, tool='heard' if take else tool):      # it answers in text, with heard
                     if m['type'] == 'response.think.delta':
                         t = ''.join(x.get('text', '') for x in m['steps']); out['think'] += t
                         on_think and on_think(t)
@@ -210,33 +224,71 @@ class LiveEngine:
         self.last = {'beat_s': round(time.time() - t0, 2), 'beats': i + late}
         return out
 
-    async def listen(self, mic, question=''):
-        """Hears the user until they have said something to the agent. Returns their words, or '' when the microphone is gone."""
-        await self.ensure()
-        await self.end()
-        while True:
-            s = Live(self.server)
+    async def ready(self, opening, tools):
+        """The session in which everything happens: it listens, takes in what the user wants, and works. Opening it takes seconds, so it is kept, also between tasks."""
+        setup = (tools, self.thinking, self.burst)                             # a session keeps what it was opened with
+        if self.session and (self.used > compaction.threshold(self.context) or setup != self.setup or not self.session.alive):
+            await self.end()
+        if not self.session:
+            if not self.making:
+                self.making = asyncio.ensure_future(self._make(opening(), tools, setup))
             try:
-                await s.open(HEAR + (f'\n\nThe agent has just asked the user: {question}\nPass on their answer.' if question else ''), [REQUEST], budget=300, mode='audio')
-                while s.used < FRESH or mic.levels[-1] > QUIET:
-                    audio = await mic.second()
-                    if not audio:
-                        return ''
-                    empty = None
-                    async for m in s.beat(None, audio=audio):
-                        if m['type'] == 'response.tool_call.done':
-                            words = ((m.get('call') or {}).get('arguments') or {}).get('text')
-                            if isinstance(words, str) and words.strip():
-                                return words.strip()
-                            empty = m['tool_call_id']
-                    if empty:
-                        await s.result(empty, 'There were no words in it. Go on listening.')
+                await asyncio.shield(self.making)                    # who waited may be gone, the session is still needed
             finally:
-                await s.close()
-            await asyncio.sleep(0.2)
+                if self.making and self.making.done():
+                    self.making = None
+            return await self.ready(opening, tools)
+        return self.session
+
+    async def _make(self, text, tools, setup):
+        s = Live(self.server)
+        try:
+            await s.open(text + (RULES if self.burst == 1 else MANY.format(self.burst)) + (NO_THINK if not self.thinking else THINK if self.burst == 1 else THINK_MANY.format(self.burst)) + VOICE + '\n' + HOW + '\n', tools, budget=max(400, min(1600, 160 * self.burst)))       # room for whole calls in one beat; the beat ends with the last one allowed
+        except BaseException:
+            await asyncio.shield(s.close())
+            raise
+        self.session, self.setup = s, setup
+        self.opened += 1
+
+    async def prepare(self, opening, tools):
+        """Between tasks: has the session open before it is needed."""
+        async with self.turn:
+            if self.used > FRESH:                                    # what matters of the last tasks is in the opening
+                await self.end()
+            await self.ready(opening, tools)
+
+    async def listen(self, opening, tools, about):
+        """Between tasks, or while a question is open: hears the user until they have said something to the agent.
+        about(): what the model should know then (awaited). Returns the arguments of its call of `heard`, or None when the microphone is gone."""
+        async with self.turn:
+            s, mic, cut = await self.ready(opening, tools), self.mic, False
+            try:
+                while True:
+                    audio = await mic.second(wait=not mic.spoke)     # nothing to compute while nobody speaks
+                    if not audio:
+                        return None
+                    take, calls, cut = bool(mic.spoke and not mic.behind), [], True
+                    if take:
+                        mic.spoke -= 1
+                        await s.say(await about() + '\n\n' + SPOKE)
+                    async for m in s.beat(BLANK, 0, audio=audio, silent=True, tool='heard' if take else ''):
+                        if m['type'] == 'response.tool_call.done':
+                            calls.append((m['tool_call_id'], m.get('call') or {}))
+                    cut = False
+                    for id, c in calls:
+                        a = c.get('arguments')
+                        if c.get('name') == 'heard' and isinstance(a, dict) and take:
+                            mic.spoke = 0
+                            self.open_calls.append(id)
+                            return a
+                        await s.result(id, 'Not done. First hear all of what the user wants.')
+            except BaseException:
+                if cut:                                              # in the middle of a beat
+                    await asyncio.shield(self.end())
+                raise
 
     async def ask_json(self, prompt, schema, image=None, think=500, **kw):
-        await self.end()
+        await self.end()                                             # the server has one session at a time
         try:
             return await ask(self.server, prompt, schema, image, max(200, think), self.thinking, self.tiles)
         finally:

@@ -70,8 +70,13 @@ def brief(t):
     return t | {'function': f | {'description': f['description'].split(' seconds: ')[0]}}
 
 
-LIVE_TOOLS = [brief(t) for t in TOOLS]
-HEARD = brief(tool('heard', 'Take down what the user has just said to you, in their words', {'text': S}, ['text']))      # only with /voice
+HEARD = brief(tool('heard', 'Take in what the user has just said or written to you, once for each time', {
+    'text': {'type': 'string', 'description': 'Their words'},
+    'kind': {'type': 'string', 'enum': ['order', 'question', 'stop', 'unfinished', 'not_to_me'], 'description': 'order: they tell you what to do or how, now or from now on. question: they want to know something that you can answer right now. stop: they want you to stop working now. unfinished: they stopped in the middle of a sentence and will go on. not_to_me: they talk to somebody else, or there were no words'},
+    'reply': {'type': 'string', 'description': 'What you answer them, in a few words. They read it at once, and the task goes on'},
+    'steps': {'type': 'array', 'items': S, 'maxItems': 15, 'description': 'For a new request that takes work, or when the plan changes: all steps still to do from now on, 1 to 8 short ones in order. Each is a result to reach, not a single click. Nothing that was not asked for'},
+    'finished_when': {'type': 'string', 'description': 'With steps: how to see that everything is finished. If they want it to go on until they say stop, or named no end: the user says stop'}}, ['text', 'kind']))      # only in live mode
+LIVE_TOOLS = [*(brief(t) for t in TOOLS), HEARD]
 QUIET = ('heard', 'note', 'step_done', 'replan', 'write_file', 'read_file', 'list_windows')     # leave the screen as it is
 IN_BURST = ('click', 'click_at', 'type_text', 'press_keys', 'choose_option', 'scroll', 'drag', 'note', 'step_done', 'write_file')   # another action may follow without a look
 NEEDED = {t['function']['name']: t['function']['parameters'] for t in [*TOOLS, HEARD]}
@@ -141,6 +146,7 @@ class Agent:
         self.browser.never = self.desktop.never = self.rules.never
         self.nothing = start or Nothing(self.windows)
         self.numbers, self.open = {}, {}                             # window -> its number, for good; number -> window, as last listed
+        self.failed, self.rows = False, []                           # failed: no session could be opened between tasks; rows: the open windows, for the model
         self.past = []                                               # earlier requests in this chat: (request, result)
         self.reset('')
 
@@ -153,6 +159,9 @@ class Agent:
         self.hints, self.dead, self.states = [], {}, {}
         self.stale = self.rethinks = self.since_step = 0
         self.show_picture, self.last_url, self.private, self.status, self.presses = True, None, False, 'idle', 0
+        self.typed = 0                                               # typed messages that the model has not taken in yet
+        self.lost = False                                            # live: an action did not fit the screen, so the model gets to see all of it again
+        self.must = ''                                               # live: the tool it has to call next
         self.path = self.compacting = None                           # compacting: the user asked for it (/compact), with this focus
 
     # ── saving ──
@@ -237,7 +246,7 @@ class Agent:
             self.task.cancel()
 
     # ── voice ──
-    # During a task the model hears the user in every beat (duplex.act). In between, and while it waits for an answer, a small session listens.
+    # During a task the model hears the user in every beat (duplex.act). In between, and while it waits for an answer, the same session listens.
     @property
     def mic(self): return getattr(self.engine, 'mic', None)
 
@@ -257,31 +266,47 @@ class Agent:
             self.emit('voice', text='The microphone stopped. Voice is off.')
         # Permission is given by typing only: a voice in a video must not be able to give it.
         asked = self.question if self.asking and not self.asking.done() and self.question[0] == 'ask' else None
-        want = bool(may and self.mic and (asked or not self.busy))
-        if self.ear and (not want or self.ear.done() or self.ear_for is not asked):
+        want = bool(may and self.live and (self.mic and asked or not self.busy) and (self.mic or getattr(self.engine, 'cold', False)) and not self.failed)
+        if self.ear and (not want or self.ear.done() or self.ear_for != (asked, self.mic)):
             self.deaf()
         if want and not self.ear:
-            self.ear_for, self.ear = asked, asyncio.create_task(self._listen(asked[1] if asked else ''))
+            self.ear_for, self.ear = (asked, self.mic), asyncio.create_task(self._listen(asked[1] if asked else '') if self.mic else self._prepare())
 
     def deaf(self):
         ear, self.ear = self.ear, None
         if ear:
             ear.cancel()
 
-    async def _listen(self, question):
+    async def _prepare(self):
         try:
-            text = await self.engine.listen(self.mic, question)
+            await self.engine.prepare(self.opening, LIVE_TOOLS)
+        except (EngineError, OSError, asyncio.TimeoutError, WebSocketException) as e:
+            self.failed = True                                       # the next request tries again, and tells the user what is wrong
+            self.log(kind='engine', error=repr(e))
+
+    async def _listen(self, question):
+        async def about():
+            if question:
+                return f'You have asked the user: {question}\nThis is their answer.'
+            await self.windows()
+            return self.news()
+        try:
+            a = await self.engine.listen(self.opening, LIVE_TOOLS, about)
         except (EngineError, OSError, asyncio.TimeoutError, WebSocketException) as e:
             self.ear = None
             self.voice(False)
             return self.emit('voice', text=f'Voice is off, the model could not listen: {e}')
         self.ear = None                                              # say() must not stop this very task
-        if text:
-            self.emit('heard', text=text)
-            self.say(text)
+        text, kind = str((a or {}).get('text') or '').strip(), (a or {}).get('kind')
+        if not text or kind in ('not_to_me', 'unfinished'):          # the window calls hark() again
+            return
+        self.emit('heard', text=text)
+        if question or kind == 'stop' or GO_ON.match(text) or self.busy:
+            return self.say(text)
+        self.task = asyncio.create_task(self._guarded(self.run(text, a)))
 
     async def _guarded(self, work):
-        t0 = time.time()
+        t0, self.failed = time.time(), False
         try:
             await work
         except asyncio.CancelledError:
@@ -349,7 +374,10 @@ class Agent:
 
     def opening(self):
         """What a new live session is told: the task and where things stand."""
-        past = ''.join(f'Earlier in this chat the user asked: {short(q, 300)}\nResult: {short(a, 900)}\n\n' for q, a in self.past[-3:])
+        past = ''.join(f'Earlier in this chat the user asked: {short(q, 300)}\nResult: {short(a, 900)}\n\n' for q, a in self.past[-4:])
+        if not self.plan or self.status in ('done', 'chat', 'idle') and not self.busy:
+            self.told = ''
+            return self.rules.prompt + '\n\n' + past + 'There is no task yet. Wait for the user.'
         parts = [self.rules.prompt, past + f'TASK: {self.request()}\nFinished when: {self.done_when}', 'PLAN\n' + self.plan_text()]
         if self.notes:
             parts.append('NOTES\n' + '\n'.join('- ' + n for n in self.notes))
@@ -373,11 +401,11 @@ class Agent:
             most = getattr(self.engine, 'burst', 1)
             goal = f'Finished when: {self.done_when}. Is that so now? Then call done. If not, do ' + ('the next action.' if most == 1 else f'the next actions: all that are already clear from this screen, up to {most}.')
             try:
-                r = await self.engine.act(self.opening, [*LIVE_TOOLS, HEARD] if self.mic else LIVE_TOOLS, f'{screen["head"]}\n{screen["text"][:9000] or "(no text)"}', screen['b64'], getattr(self, 'answers', None),
-                                          '\n'.join(attention), goal=goal, think=self.stale > 0, waiting=lambda: bool(self.inbox), on_think=lambda s: self.emit('think', text=s))
+                r = await self.engine.act(self.opening, LIVE_TOOLS, f'{screen["head"]}\n{screen["text"][:9000] or "(no text)"}', screen['b64'], getattr(self, 'answers', None),
+                                          '\n'.join(attention), goal=goal, think=self.stale > 0, waiting=lambda: bool(self.inbox), on_think=lambda s: self.emit('think', text=s), tool='heard' if self.typed else self.must, whole=self.lost)
+                self.lost = False
+                self.must = ''
                 self.emit('thought', text=r['think'].strip())
-                if self.mic and r['text'].strip():
-                    self.emit('said', text=r['text'].strip())
                 if not r['calls'] and self.inbox:
                     raise Interrupted
                 return r
@@ -402,7 +430,34 @@ class Agent:
         for w in found[:30]:
             if w['pid'] != own:
                 self.open[self.numbers.setdefault(w['window'], len(self.numbers) + 1)] = w
-        return [f'[{n}] {w["app"]}: "{short(w["title"], 80)}"' + (' (minimized)' if w['minimized'] else '') for n, w in self.open.items()]
+        self.rows = [f'[{n}] {w["app"]}: "{short(w["title"], 80)}"' + (' (minimized)' if w['minimized'] else '') for n, w in self.open.items()]
+        return self.rows
+
+    def news(self, text=''):
+        """What the model should know when a request comes in."""
+        now = {'browser': 'You are in your own browser.', 'desktop': 'You are in an app window.'}.get(self.surface.kind, 'You are not in any window yet.')
+        return (f'NEW REQUEST FROM THE USER: {text}\n' if text else '') + f'{time.strftime("%A %d %B %Y, %H:%M")}. {now} Open windows on this PC:\n' + ('\n'.join(self.rows) or 'none') + ('\nCall heard now.' if text else '')
+
+    async def take_in(self, text):
+        """The model reads a new request and plans it, in the session in which it will also work."""
+        await self.windows()
+        results = None
+        for attempt in range(3):
+            try:
+                screen = await self.look()
+                r = await self.engine.act(self.opening, LIVE_TOOLS, f'{screen["head"]}\n{screen["text"][:9000] or "(no text)"}', screen['b64'], results, self.news(text), tool='heard')
+                a = next((c['args'] for c in r['calls'] if c['name'] == 'heard' and c['args'] is not None), None)
+                if a:
+                    return a
+                error, results = 'no plan', {c['id']: 'ERROR: not a valid call, so it was not understood. Give the call again' for c in r['calls']}
+            except (EngineError, OSError, asyncio.TimeoutError, WebSocketException) as e:
+                error = e
+                await self.engine.end()
+                await asyncio.sleep(1 + attempt)
+            self.log(kind='engine', error=repr(error))
+        if isinstance(error, Exception):
+            raise EngineError(f'the model failed three times: {error}')
+        return {'kind': 'order'}
 
     async def make_plan(self, text):
         now = {'browser': 'The agent is in its own browser now.', 'desktop': 'The agent is in an app window now.'}.get(self.surface.kind, 'The agent is not in any window yet.')
@@ -459,7 +514,8 @@ Give:
         return m + [{'role': 'user', 'content': content}]
 
     # ── one task ──
-    async def run(self, text=None):
+    async def run(self, text=None, heard=None):
+        """heard: what the model made of a request it heard itself."""
         if text is not None:
             if self.goal and self.status in ('done', 'unconfirmed'):
                 pass                                                 # the result is already in self.past
@@ -469,8 +525,16 @@ Give:
             self.reset(text)
             self.surface = surface
             await self.engine.ensure(lambda s: self.emit('status', text=s))
-            self.emit('status', text='planning')
-            p = await self.make_plan(text)
+            if not heard:
+                self.emit('status', text='planning')
+            if self.live:
+                a = heard or await self.take_in(text)
+                steps, reply = a.get('steps') if isinstance(a.get('steps'), list) else [], str(a.get('reply') or '').strip()
+                p = {'kind': 'chat' if a.get('kind') != 'order' and reply and not steps else 'task', 'reply': reply, 'steps': [str(s) for s in steps], 'done_when': str(a.get('finished_when') or '').strip() or 'everything the user asked for is finished'}
+                if reply and p['kind'] == 'task':
+                    self.emit('said', text=reply)
+            else:
+                p = await self.make_plan(text)
             if p['kind'] == 'chat':
                 self.status = 'chat'
                 self.past.append([text, p['reply']])
@@ -505,7 +569,7 @@ Give:
             if after is None:
                 return
             before = after
-            if self.stale >= 6:
+            if self.stale >= 6 and not (self.mic and self.mic.talking):      # first what the user says
                 await self.rethink(after)
             await self.compact_if_full()
 
@@ -532,8 +596,8 @@ Give:
                     await self.rethink(screen)
                 continue
             name, args = call['name'], call['args']
-            if name == 'done' and (self.inbox or acted):             # decided before the model could hear the user, or see what its last action did
-                stop = 'the user said something at the same moment' if self.inbox else 'first see what your last action did'
+            if name == 'done' and (self.inbox or acted or self.mic and self.mic.talking):             # decided before the model could hear the user, or see what its last action did
+                stop = 'the user said something at the same moment' if self.inbox or self.mic and self.mic.talking else 'first see what your last action did'
                 result = self.answers[call['id']] = f'Not ended yet: {stop}.'
                 self.history.append({'name': name, 'args': args, 'result': result, 'step': self.step})
                 continue
@@ -554,6 +618,7 @@ Give:
                     await self.surface.settle()
                 after = await self.look() if acted else screen
                 result = self.judge(name, args, screen, after, result, ok)
+                self.lost = self.lost or not ok
                 screen = after
             self.answers[call['id']] = result
             self.history.append({'name': name, 'args': args, 'result': result, 'step': self.step})
@@ -566,7 +631,7 @@ Give:
         """Why the next action of a burst must not follow, or ''."""
         if not ok:
             return 'the action before it failed'
-        if self.inbox:
+        if self.inbox or self.mic and self.mic.talking:
             return 'the user said something'
         if name not in IN_BURST:
             return 'the screen has changed'
@@ -578,7 +643,8 @@ Give:
     def hear(self, text):
         self.extra.append(text)
         self.history.append({'user': text})
-        self.hints.append(f'The user just said: "{text}". Take it into account now. Change the plan with replan if needed.')
+        self.typed += self.live
+        self.hints.append(f'The user just wrote: "{text}". ' + ('Call heard now, before any other action.' if self.live else 'Take it into account now. Change the plan with replan if needed.'))
         self.stale = 0
 
     async def look(self):
@@ -660,6 +726,12 @@ Give:
             tried = '; '.join(short(h.get('result', ''), 80) for h in self.history[-4:])
             answer = await self.ask(f'I have tried several ways and cannot get past this: {self.next_step()}\nLast attempts: {tried}\nHow should I go on?')
             return self.hear(answer)
+        if self.live:                                                # in the running session: it goes on hearing the user
+            self.dead.clear()
+            self.states.clear()
+            self.hints.append('You are stuck: your last actions did not bring you further. Find a clearly different way that keeps to everything the user has said (another control, another page or site, the keyboard, another tool), and call replan with the remaining steps. If nothing is left that you may do, or the goal is already reached, the only step is to call done and say so.')
+            self.must = 'replan'
+            return
         r = await self.engine.ask_json(f"""An agent is stuck. Find a different way to reach the goal.
 Request: {self.request()}
 Plan:\n{self.plan_text()}
@@ -853,7 +925,7 @@ Say what the problem is, a clearly different approach (another control, another 
                     break
                 n += 1
             pause = asyncio.ensure_future(self.surface.pause(n))
-            while not pause.done() and not self.inbox:
+            while not pause.done() and not self.inbox and not (self.mic and self.mic.talking):
                 await asyncio.wait({pause}, timeout=0.2)
             if not pause.done():
                 pause.cancel()
@@ -863,7 +935,7 @@ Say what the problem is, a clearly different approach (another control, another 
         s = min(60, max(1, int(a['seconds'])))
         for _ in range(s * 5):
             await asyncio.sleep(0.2)
-            if self.inbox:
+            if self.inbox or self.mic and self.mic.talking:
                 break
         return f'waited {s} s'
 
@@ -917,12 +989,33 @@ Say what the problem is, a clearly different approach (another control, another 
 
     async def do_heard(self, a):
         text = str(a['text']).strip()
-        if STOP.match(text):
+        kind, reply, typed, self.typed = str(a.get('kind') or 'order'), str(a.get('reply') or '').strip(), self.typed, 0
+        if kind == 'question' and not reply:
+            self.typed = typed
+            raise ToolError('give your answer in reply')
+        if self.mic:
+            self.mic.spoke = 0
+        if kind == 'stop' or STOP.match(text):
             self.stop()
+            await asyncio.sleep(0)                                   # ends here, before anything else is done
             return 'stopping'
-        if text:
-            self.hear(text)
-        return 'noted'
+        if kind in ('not_to_me', 'unfinished') and not typed:
+            return 'Go on with the task'
+        if reply:
+            self.emit('said', text=reply)
+        if kind == 'question' and typed == 1 and self.extra:         # answered: nothing to keep in mind for the rest of the task
+            self.extra.pop()
+        if not typed and text and text not in [h.get('user') for h in self.history[-3:]]:      # typed messages were kept when they came in, and it may hear the same words twice
+            self.history.append({'user': text})
+            if kind != 'question':
+                self.extra.append(text)
+        self.stale, changed = 0, False
+        if isinstance(a.get('steps'), list) and a['steps']:
+            await self.do_replan(a)
+            changed = True
+        if str(a.get('finished_when') or '').strip():
+            self.done_when, changed = str(a['finished_when']).strip(), True
+        return 'the plan has changed' if changed else 'noted. Go on with the task'
 
     async def do_note(self, a):
         t = str(a['text']).strip()

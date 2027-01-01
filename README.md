@@ -32,7 +32,7 @@ Without `--delay` (or `HARNESS_DELAY`), live mode looks again as soon as the pag
 
 With `--burst N` (or `HARNESS_BURST`) the model may send up to N actions at once; it decides how many. A burst ends early when an action fails or another page or window opens. `/burst 3 0.2` changes it while it runs, `/burst 1` turns it off. It is off by default: on pages that change with every click, the model tends to guess ahead.
 
-Live mode sends `compressed` pictures by default, about 530 x 370 pixels. `--frames hd` (or `HARNESS_FRAMES`, or `/frames hd` while it runs) sends about 4 times the pixels, for games, drawings and apps where the text of the page is not enough. The text of a page is sent as text either way. A model server on another machine must be up to date and started with `agent-serve.py`; others ignore it.
+Live mode sends `compressed` pictures by default, about 530 x 370 pixels. `--frames hd` (or `HARNESS_FRAMES`, or `/frames hd` while it runs) sends about 4 times the pixels, for games, drawings and apps where the text of the page is not enough. The text of a page is sent as text either way. A model server on another machine must be up to date and started with `agent-serve.py`; others ignore it, and may miss what you say during a task.
 
 Type a request, or a correction while it works. Esc stops, `continue` resumes, `/help` lists the commands. It can also look into and work in windows you already have open, for example "what does my Firefox window say?".
 
@@ -40,11 +40,13 @@ Type a request, or a correction while it works. Esc stops, `continue` resumes, `
 
 `/voice` turns the microphone on or off in live mode. It is off at every start. While it is on, a level meter shows next to the input.
 
-- The model hears you directly, there is no separate speech recognition. Speak a request, a correction during a task, the answer to a question, or "stop".
+- The model hears you directly, there is no separate speech recognition. Speak a request, the answer to a question, or "stop".
+- You can talk while it works. It goes on, and when you stop speaking it takes in what you said: a correction or an addition changes the plan, a question is answered on screen, and talk that is not meant for it is ignored. It can misjudge the last one.
+- Typed messages during a task are taken in the same way.
 - Questions that ask for permission still need a typed `y`.
 - It answers in text, not with a voice.
-- It uses the default input device of Windows, and the model runs all the time while it listens.
-- The sound goes only to the model server, which is another PC if you use `--api`. The server keeps it in its temp folder until the live session ends. If it is killed, files can stay in `%TEMP%\omni_ws_*`.
+- It uses the default input device of Windows. The model computes only while somebody speaks or a task runs.
+- The sound goes only to the model server, which is another PC if you use `--api`. The server keeps it in its temp folder until the live session ends; the session stays open between tasks. If it is killed, files can stay in `%TEMP%\omni_ws_*`.
 
 ## Model server
 

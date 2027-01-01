@@ -14,7 +14,6 @@ TITLE = 'MiniCPM Agent'
 ROLES = {'AXButton': 'button', 'AXMenuButton': 'button', 'AXTextField': 'input', 'AXTextArea': 'textarea', 'AXLink': 'link', 'AXCheckBox': 'checkbox', 'AXRadioButton': 'radio', 'AXComboBox': 'select',
          'AXSlider': 'slider', 'AXIncrementor': 'number', 'AXMenuItem': 'menuitem', 'AXTab': 'tab', 'AXRow': 'row', 'AXCell': 'cell', 'AXImage': 'image', 'AXStaticText': 'text', 'AXSecureTextField': 'password'}
 IDLE_MS = 2500
-PAUSE_MS, PAUSE_MAX = 400, 1.0                                    # a gap between keys, and the longest wait for one in seconds
 LOOKS = {'user.idle', 'observe', 'screenshot', 'bg.active', 'bg.list', 'bg.shot', 'bg.ready', 'window.front'}      # change nothing in the app, so they can be asked again
 REFUSED = re.compile(r'\b(cmd|command prompt|powershell|pwsh|terminal|wsl|ubuntu|debian|registry editor|regedit|run|git bash|cygwin|computer management|group policy)\b', re.I)
 REFUSED_EXE = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', 'conhost.exe', 'openconsole.exe', 'regedit.exe', 'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe', 'mmc.exe'}
@@ -102,11 +101,7 @@ class Desktop:
         raise ToolError('the user kept using the computer; ask them when to continue')
 
     async def quiet(self, op, **args):
-        """An action in the background. An app may hold the focus for an instant, so a gap in the user's typing or dragging is better.
-        It is not waited for long: keys pressed in that instant are sent to the user's window anyway (Bg.Divert)."""
-        end = asyncio.get_running_loop().time() + PAUSE_MAX
-        while not self.dry and (await self.raw('user.idle'))['hands_ms'] < PAUSE_MS and asyncio.get_running_loop().time() < end:
-            await asyncio.sleep(0.05)
+        """An action in the background. An app may hold the focus for an instant, so the helper does it between two strokes of the user's keys (Own.Gap)."""
         try:
             return await self.raw(op, **args)
         except ToolError as e:                                       # a message box closed in the meantime: go on in the app itself
@@ -312,11 +307,19 @@ class Desktop:
         return f'typed "{text[:80]}" into {e["kind"]} "{e.get("title", "")}"' + (' and pressed Enter' if submit else '')
 
     async def press(self, keys):
+        """Presses keys one after another and tells which ones changed nothing. In live mode nobody checks, the next screen shows it, except right after typing: see below."""
+        if self.quick and not self.real and not self.field:
+            for k in keys:
+                await self.quiet('bg.keys', window=self.window, keys=k)
+            await self.settle()
+            return 'pressed ' + ', '.join(keys), []
         text, dead = await self._press(keys)
         if not self.real and self.field and len(dead) == len(keys):   # the text box has no focus of its own yet: a click gives it
             await self.quiet('bg.click', window=self.window, x=self.field[0], y=self.field[1])
             await asyncio.sleep(0.4)
             text, dead = await self._press(keys)
+        if len(dead) < len(keys):
+            self.field = None                                        # keys arrive
         return text, dead
 
     async def _press(self, keys):

@@ -267,10 +267,8 @@ static partial class Program
         // Keeps the user's window on top for a moment, so that an app that pushes itself forward cannot be seen doing it.
         static void Covered(IntPtr user, Action act)
         {
-            bool pin = user != IntPtr.Zero && Native.IsWindowVisible(user) && (Native.GetWindowLong(user, -20) & 8) == 0 && !pids.Contains(Pid(user));
-            if (pin) NativeBg.SetWindowPos(user, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x4000);
-            try { act(); }
-            finally { if (pin) NativeBg.SetWindowPos(user, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x4000); }
+            EndGuard(); Own.Gap(); bool pin = Pinnable(user); if (pin) Pin(user, true);
+            try { act(); } finally { if (pin) Pin(user, false); }
         }
 
         static IntPtr calmed;
@@ -281,27 +279,43 @@ static partial class Program
             calmed = on ? h : IntPtr.Zero; NativeBg.SetWindowLong(h, -20, on ? style | 0x08000000 : style & ~0x08000000); return true;
         }
 
-        /** Runs an action and gives the front back to the user if the app grabbed it. */
+        static Thread guard; static readonly ManualResetEvent guardEnds = new ManualResetEvent(false);
+        /** The next action protects the user's window itself, so the watch of the last one ends. Called on the thread that takes the requests. */
+        public static void EndGuard()
+        {
+            if (guard == null) return;
+            guardEnds.Set(); guard.Join(); guard = null; guardEnds.Reset();
+        }
+        static void Pin(IntPtr user, bool on) { NativeBg.SetWindowPos(user, new IntPtr(on ? -1 : -2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x4000); }
+        static bool Pinnable(IntPtr user) { return user != IntPtr.Zero && Native.IsWindowVisible(user) && (Native.GetWindowLong(user, -20) & 8) == 0 && !pids.Contains(Pid(user)); }
+
+        /** Runs an action and gives the front back to the user if the app grabbed it. The watch for that goes on after the action, while the agent already looks at the result. */
         static void KeepFront(IntPtr target, Action act, int watchMs, bool pin = true)
         {
             var user = Native.GetForegroundWindow(); int pid = Pid(target);
             if (user == IntPtr.Zero || Pid(user) == pid) { act(); return; }   // the user is in this app: nothing to protect
-            lock (parked) AddPids(target);
+            Own.Gap(); lock (parked) AddPids(target);
             var root = NativeBg.GetAncestor(target, 3); var place = Above(root);
             Interlocked.Exchange(ref actedAt, Clock.ElapsedMilliseconds);
-            Action<IntPtr, Action> cover = Covered; if (!pin) cover = (u, a) => a();   // a pen needs to reach the window
-            cover(user, () =>
+            pin = pin && Pinnable(user); if (pin) Pin(user, true);               // a pen needs to reach the window: no pin then
+            bool locked = NativeBg.LockSetForegroundWindow(1);
+            try { act(); } catch { if (pin) Pin(user, false); throw; } finally { if (locked) NativeBg.LockSetForegroundWindow(2); }
+            Interlocked.Exchange(ref actedAt, Clock.ElapsedMilliseconds);
+            guard = new Thread(() =>
             {
-                bool locked = NativeBg.LockSetForegroundWindow(1);
-                try { act(); } finally { if (locked) NativeBg.LockSetForegroundWindow(2); }
-                Interlocked.Exchange(ref actedAt, Clock.ElapsedMilliseconds);
-                for (int t = 0; t < watchMs; t += 25)                         // the event handler is quicker; this is the safety net
+                try
                 {
-                    Thread.Sleep(25); var now = Native.GetForegroundWindow();
+                for (int t = 0; t < watchMs && !guardEnds.WaitOne(25); t += 25)   // the event handler is quicker; this is the safety net
+                {
+                    var now = Native.GetForegroundWindow();
                     if (now != user && now != IntPtr.Zero && pids.Contains(Pid(now)) && !UserWants(now) && Native.IsWindowVisible(user)) { Put(root, place); Activate(user); }
                 }
                 if (!UserWants(root) && Native.GetForegroundWindow() != root && Above(root) != place) Put(root, place);
-            });
+                }
+                catch (Exception e) { Log("guard: " + e.Message); }
+                finally { if (pin) Pin(user, false); }
+            }) { IsBackground = true, Name = "guard" };
+            guard.Start();
         }
         // The place among the other windows. What the user put in view stays in view; an app that pushes itself forward goes back to where it was.
         static IntPtr Above(IntPtr h) { var p = h; for (int i = 0; i < 500; i++) { p = Native.GetWindow(p, 3); if (p == IntPtr.Zero || Native.IsWindowVisible(p) && Pid(p) != Pid(h) && Class(p) != "tooltips_class32") return p; } return IntPtr.Zero; }

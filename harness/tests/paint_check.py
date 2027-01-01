@@ -25,7 +25,6 @@ async def main():
         while on: await d.raw('test.user'); await asyncio.sleep(.05)
     pid = None
     try:
-        import harness.desktop as mod; mod.PAUSE_MS = 0
         m = asyncio.create_task(moving())
         await d.open_app('mspaint'); s = await d.look(); w = d.window; pid = pid_of(w); await asyncio.sleep(.6)
         check('focus stays with the user although the mouse moves: opening', front() == me, f'front {front()} user {me} paint {w}')

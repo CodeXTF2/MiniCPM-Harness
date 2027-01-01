@@ -125,6 +125,7 @@ static partial class Program
         Emit(D("ready", true, "version", "1"));
         string line;
         while ((line = input.ReadLine()) != null) if (line.Trim() != "") Handle(line);
+        Bg.EndGuard();
         return 0;
     }
 
@@ -138,6 +139,7 @@ static partial class Program
                 var up = (Native.KBDLL)Marshal.PtrToStructure(l, typeof(Native.KBDLL));
                 bool alt = up.vk == 0x12 || up.vk == 0xA4 || up.vk == 0xA5, tabbed = altTab; if (alt) altTab = false;
                 if ((up.flags & 0x10) == 0 && (up.vk == 0x5B || up.vk == 0x5C || alt && tabbed)) { wantKey = true; Interlocked.Exchange(ref wantAt, Clock.ElapsedMilliseconds); }   // Alt+Tab switches when Alt is let go
+                if ((up.flags & 0x10) == 0) Own.KeyUp();
                 if ((up.flags & 0x10) == 0 && Bg.Divert(up)) return new IntPtr(1);
             }
             if (code >= 0 && ((int)w == 0x100 || (int)w == 0x104))
@@ -229,6 +231,7 @@ static partial class Program
                 for (int i = 0; i < 20 && Native.GetForegroundWindow() != want; i++) { if (i % 5 == 0) Activate(want); Pause(50); }
                 return D("front", Native.GetForegroundWindow() == want);
         }
+        if (r.Op != "observe" && r.Op != "screenshot" && r.Op != "bg.shot" && r.Op != "bg.active" && r.Op != "bg.list") Bg.EndGuard();   // looking goes on beside it
         if (!r.Dry)
         {
             CheckHalt();
@@ -242,8 +245,14 @@ static partial class Program
             case "bg.keys": return Bg.Keys(r);
             case "bg.scroll": return Bg.Scroll(r);
             case "bg.drag": return Bg.Drag(r);
-            case "test.user":     // tests only: stands for a mouse movement, or for the user asking for a window
+            case "test.user":     // tests only: stands for a mouse movement, for the user asking for a window, or for keys (ms down, ms up, how long)
                 if (Environment.GetEnvironmentVariable("CUA_TEST") != "1") throw new CuaError("bad_args", "unknown op");
+                if (r.Num("down", 0) > 0)
+                {
+                    int down = (int)r.Num("down", 0), rest = (int)r.Num("up", 0); long until = Clock.ElapsedMilliseconds + (long)r.Num("ms", 0);
+                    new Thread(() => { while (Clock.ElapsedMilliseconds < until) { Own.PhysicalKey(false); Thread.Sleep(down); Own.KeyUp(); Thread.Sleep(rest); } }) { IsBackground = true }.Start();
+                    return true;
+                }
                 Interlocked.Exchange(ref userAt, Clock.ElapsedMilliseconds); if (r.Num("want", 0) > 0) { wantWindow = new IntPtr((long)r.Num("window", 0)); wantKey = wantWindow == IntPtr.Zero; Interlocked.Exchange(ref wantAt, Clock.ElapsedMilliseconds); }
                 return true;
             case "bg.raise": return Bg.Raise(r);
@@ -324,6 +333,16 @@ static partial class Program
         /** Time since the user last did something that a change of focus could disturb. Moving the mouse is not that. */
         public static long HandsMs() { return Holding ? 0 : Clock.ElapsedMilliseconds - Math.Max(Interlocked.Read(ref keyAt), Interlocked.Read(ref enterAt)); }
         public static void PhysicalKey(bool enter) { Interlocked.Exchange(ref enter ? ref enterAt : ref keyAt, Clock.ElapsedMilliseconds); }
+        static long upAt = -BUSY_MS;
+        public static void KeyUp() { Interlocked.Exchange(ref upAt, Clock.ElapsedMilliseconds); }
+        /** In the middle of a key press or a drag. Between two keys of someone who types there is time enough for an app to hold the focus for an instant. */
+        static bool MidStroke()
+        {
+            long down = Math.Max(Interlocked.Read(ref keyAt), Interlocked.Read(ref enterAt)), up = Interlocked.Read(ref upAt), now = Clock.ElapsedMilliseconds;
+            return Holding || (down > up ? now - down < 600 : now - up < 20);     // a key that is held repeats, so an old one was let go unseen
+        }
+        /** Waits for the moment between two strokes, at most a second. Keys pressed in the instant after it still reach the user's window (Bg.Divert). */
+        public static void Gap() { for (long end = Clock.ElapsedMilliseconds + 1000; MidStroke() && Clock.ElapsedMilliseconds < end;) Pause(5); }
         static readonly string OwnTitle = Environment.GetEnvironmentVariable("CUA_OWN_TITLE"); // the terminal chat of the harness
         static bool Is(IntPtr h) { if (h == IntPtr.Zero) return false; var t = Title(h); return t.EndsWith(PAGE_TITLE, StringComparison.Ordinal) || !string.IsNullOrEmpty(OwnTitle) && t.Contains(OwnTitle); }
         static bool Usable(IntPtr h)
@@ -372,6 +391,20 @@ static partial class Program
     static class Ui
     {
         static readonly Dictionary<string, AutomationElement> Map = new Dictionary<string, AutomationElement>();
+        // A control keeps its number for as long as it exists, whatever appears before it.
+        static readonly Dictionary<string, int> Numbers = new Dictionary<string, int>();
+        static string Number(AutomationElement e, Dictionary<string, object> o)
+        {
+            int[] run = null; try { run = e.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty, true) as int[]; } catch (Exception) { }
+            var key = run != null && run.Length > 0 ? string.Join(".", run) : o["role"] + "|" + o["title"];      // some old apps give no identity
+            int n;
+            for (int same = 1; ; same++)
+            {
+                var k = same == 1 ? key : key + "#" + same;
+                if (!Numbers.TryGetValue(k, out n)) Numbers[k] = n = Numbers.Count + 1;
+                if (!Map.ContainsKey("e" + n)) return "e" + n;
+            }
+        }
         static readonly Dictionary<string, Dictionary<string, object>> Info = new Dictionary<string, Dictionary<string, object>>();
         static readonly CacheRequest Cache = MakeCache();
 
@@ -380,7 +413,7 @@ static partial class Program
             var c = new CacheRequest { TreeScope = TreeScope.Element | TreeScope.Children, TreeFilter = Automation.ControlViewCondition, AutomationElementMode = AutomationElementMode.Full };
             foreach (var p in new[] { AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty,
                 AutomationElement.IsOffscreenProperty, AutomationElement.IsPasswordProperty, AutomationElement.HelpTextProperty,
-                AutomationElement.AutomationIdProperty, AutomationElement.IsEnabledProperty, ValuePattern.ValueProperty }) c.Add(p);
+                AutomationElement.AutomationIdProperty, AutomationElement.IsEnabledProperty, ValuePattern.ValueProperty, AutomationElement.RuntimeIdProperty }) c.Add(p);
             return c;
         }
 
@@ -493,7 +526,7 @@ static partial class Program
                 if (actionable.Count + other.Count > max) truncated = true;
                 foreach (var x in kept)
                 {
-                    var id = "e" + (elements.Count + 1);
+                    var id = Number(x.Value, x.Key);
                     x.Key["id"] = id; Map[id] = x.Value; Info[id] = x.Key;
                     elements.Add(x.Key);
                 }
