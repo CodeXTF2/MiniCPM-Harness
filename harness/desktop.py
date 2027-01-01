@@ -1,7 +1,8 @@
 """Windows apps, through cua-helper.exe.
 
 Normally works in the background: the app is an ordinary window behind the user's windows. The real mouse and keyboard are not touched.
-With `real` set (only after the user agreed) it uses the real mouse and keyboard, and waits while the user is using them."""
+With `real` set (the user agreed, or chose the foreground) it uses the real mouse and keyboard in the window in front, and waits while the user is using them.
+What it sees is always the app's own window, whatever covers it."""
 import asyncio, base64, io, json, os, re, subprocess
 from pathlib import Path
 from PIL import Image, ImageChops
@@ -14,7 +15,7 @@ TITLE = 'MiniCPM Agent'
 ROLES = {'AXButton': 'button', 'AXMenuButton': 'button', 'AXTextField': 'input', 'AXTextArea': 'textarea', 'AXLink': 'link', 'AXCheckBox': 'checkbox', 'AXRadioButton': 'radio', 'AXComboBox': 'select',
          'AXSlider': 'slider', 'AXIncrementor': 'number', 'AXMenuItem': 'menuitem', 'AXTab': 'tab', 'AXRow': 'row', 'AXCell': 'cell', 'AXImage': 'image', 'AXStaticText': 'text', 'AXSecureTextField': 'password'}
 IDLE_MS = 2500
-LOOKS = {'user.idle', 'observe', 'screenshot', 'bg.active', 'bg.list', 'bg.shot', 'bg.ready', 'window.front'}      # change nothing in the app, so they can be asked again
+LOOKS = {'user.idle', 'observe', 'screenshot', 'bg.active', 'bg.list', 'bg.look', 'bg.shot', 'bg.ready', 'window.front'}      # change nothing in the app, so they can be asked again
 REFUSED = re.compile(r'\b(cmd|command prompt|powershell|pwsh|terminal|wsl|ubuntu|debian|registry editor|regedit|run|git bash|cygwin|computer management|group policy)\b', re.I)
 REFUSED_EXE = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', 'conhost.exe', 'openconsole.exe', 'regedit.exe', 'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe', 'mmc.exe'}
 
@@ -59,12 +60,12 @@ class Desktop:
             self.n += 1
             f = self.waiting[self.n] = asyncio.get_running_loop().create_future()
             try:
-                self.proc.stdin.write((json.dumps({'id': self.n, 'op': op, **args}) + '\n').encode())
+                self.proc.stdin.write((json.dumps({'id': self.n, 'op': op, 'limit': timeout, **args}) + '\n').encode())
                 self.proc.stdin.flush()
             except OSError:                                          # it stopped just now; the reader answers with None
                 pass
             try:
-                m = await asyncio.wait_for(f, timeout)
+                m = await asyncio.wait_for(f, timeout + 2)           # a helper that is stuck ends by itself at the limit
             except asyncio.TimeoutError:
                 raise ToolError(f'Windows did not respond ({op})') from None
             if m or again or op not in LOOKS:
@@ -80,17 +81,19 @@ class Desktop:
         told = False
         for _ in range(1200):
             if not self.dry:
-                u = await self.raw('user.idle')
-                if u['ms'] < IDLE_MS and self.window and u['window'] != self.window:
-                    told = told or self.status('waiting: you are using another window') or True
-                    await asyncio.sleep(0.5)
-                    continue
-                if self.window and u['window'] != self.window:
+                u = await self.raw('user.idle', **({'window': self.window} if self.window else {}))
+                if self.window and not u['there']:
+                    if u['ms'] < IDLE_MS:
+                        told = told or self.status('waiting: you are using another window') or True
+                        await asyncio.sleep(0.5)
+                        continue
                     try:
-                        await self.raw('window.front', window=self.window)
+                        up = (await self.raw('window.front', window=self.window))['front']
                     except ToolError:
                         self.window = None
                         raise ToolError('the app window was closed; open the app again') from None
+                    if not up:                                       # else the click would land in what covers it
+                        raise ToolError('Windows does not let the app come to the front now. Use wait, or ask the user to click on it')
             try:
                 return await self.raw(op, **args)
             except ToolError as e:
@@ -117,46 +120,50 @@ class Desktop:
         await asyncio.sleep(fixed if fixed is not None else 0.2 if self.quick else 0.45)
         if self.dry:
             return
-        if self.real:
-            self.window = (await self.raw('user.idle'))['window']    # dialogs and new windows of the app become the target
-        else:
-            await self.follow()
+        await self.arrive()
 
     async def same_page(self):
         before = self.window
-        if self.real:
-            self.window = (await self.raw('user.idle'))['window']
-        else:
-            await self.follow()
+        await self.arrive()
         return self.window == before
 
     async def pause(self, n):
         await asyncio.sleep(min(8, 2 ** (n - 1)))
 
+    async def arrive(self):
+        """After an action: goes on where it led to. With the real mouse that can be a window of another program, unless the user has just changed windows."""
+        if self.real:
+            u = await self.raw('user.idle')
+            if not self.window or u['ms'] >= IDLE_MS:
+                self.window, self.pid = u['window'], u['pid']
+        await self.follow()
+
     async def follow(self):
-        w = await self.raw('bg.active', window=self.window, pid=self.pid)
+        w = self.now_in(await self.raw('bg.active', window=self.window, pid=self.pid))
+        if w['minimized']:
+            await self.quiet('bg.ready', window=self.window)
+        return w
+
+    def now_in(self, w):
         if self.refused(w):
             raise ToolError('command windows are not used')
         self.window, self.pid = w['window'], w['pid']
-        if w['minimized']:
-            await self.quiet('bg.ready', window=self.window)
         return w
 
     async def windows(self):
         return [w for w in await self.raw('bg.list') if not self.refused(w) and TITLE not in w['title']]
 
     async def look(self):
-        if self.real:
-            o, s = await self.raw('observe', max_elements=140, budget_ms=900), await self.raw('screenshot', max_width=1280, quality=0.7)
-        else:
-            if not self.window:
-                raise ToolError('no app is open; use open_app')
-            await self.follow()
-            o = await self.raw('observe', window=self.window, max_elements=140, budget_ms=900)
-            try:
-                s = await self.raw('bg.shot', window=self.window, max_width=1120, quality=0.7)
-            except ToolError:
-                s = {'image_base64': None, 'screen_frame': o['window']['frame']}
+        if not self.window:
+            raise ToolError('no app is open; use open_app')
+        for again in (False, True):
+            r = await self.raw('bg.look', window=self.window, pid=self.pid, max_elements=140, budget_ms=900, max_width=1120, quality=0.7)
+            if not self.now_in(r['window'])['minimized'] or again:
+                break
+            await self.follow()                                  # shows it again, behind the user's windows
+        if not r.get('seen'):
+            raise ToolError('the window is minimised again and again, so there is nothing to see. Ask the user whether you may go on in it')
+        o, s = r['seen'], r['shot'] or {'image_base64': None, 'screen_frame': r['seen']['window']['frame']}
         self.frame, self.seen = s['screen_frame'], {}
         lines, controls = [], 0
         for e in o['elements']:
@@ -168,6 +175,8 @@ class Desktop:
             else:
                 controls += 1
                 lines.append(f'[{i}] {role} "{e.get("title", "")}"' + (f' = "{e["value"]}"' if e.get('value') else ''))
+        if r['window']['hung']:
+            lines.insert(0, 'THE APP DOES NOT RESPOND AT THE MOMENT. Use wait; what you see may be old or incomplete.')
         mode = 'real mouse and keyboard' if self.real else 'in the background'
         return {'head': f'DESKTOP APP ({mode}): {o["app"]["name"]}, window "{o["window"]["title"]}"', 'text': '\n'.join(lines)[:7000], 'url': f'app:{o["app"]["name"]}/{o["window"]["title"]}',
                 'visual': True, 'b64': s['image_base64'], 'thumb': picture(base64.b64decode(s['image_base64'])) if s['image_base64'] else None}
@@ -258,7 +267,9 @@ class Desktop:
         fx, fy, fw, fh = self.frame
         px = [[fx + min(max(x, 0), 999) / 1000 * fw, fy + min(max(y, 0), 999) / 1000 * fh] for x, y in points]
         if self.real:
-            raise ToolError('dragging works only without the real mouse; call open_app again for that')
+            await self.send('mouse.drag', points=px, timeout=30)
+            await self.settle()
+            return f'dragged from {points[0]} to {points[-1]}' + (f' through {len(points) - 2} points' if len(points) > 2 else '')
         for again in (False, True):
             before = await self._spot(px)
             await self.quiet('bg.drag', window=self.window, points=px, timeout=30)
@@ -308,9 +319,9 @@ class Desktop:
 
     async def press(self, keys):
         """Presses keys one after another and tells which ones changed nothing. In live mode nobody checks, the next screen shows it, except right after typing: see below."""
-        if self.quick and not self.real and not self.field:
+        if self.quick and (self.real or not self.field):
             for k in keys:
-                await self.quiet('bg.keys', window=self.window, keys=k)
+                await self.send('key.press', keys=k) if self.real else await self.quiet('bg.keys', window=self.window, keys=k)
             await self.settle()
             return 'pressed ' + ', '.join(keys), []
         text, dead = await self._press(keys)
@@ -324,14 +335,14 @@ class Desktop:
 
     async def _press(self, keys):
         dead = []
-        shot = lambda: self.raw('screenshot', max_width=400, quality=0.5) if self.real else self.raw('bg.shot', window=self.window, max_width=400, quality=0.5)
-        text = self._text(await self.raw('observe', max_elements=140, budget_ms=500, **({} if self.real else {'window': self.window})))
+        shot = lambda: self.raw('bg.shot', window=self.window, max_width=400, quality=0.5)
+        text = self._text(await self.raw('observe', max_elements=140, budget_ms=500, window=self.window))
         before = picture(base64.b64decode((await shot())['image_base64']))
         for k in keys:
             await self.send('key.press', keys=k) if self.real else await self.quiet('bg.keys', window=self.window, keys=k)
             await self.settle()
             now = picture(base64.b64decode((await shot())['image_base64']))
-            was, text = text, self._text(await self.raw('observe', max_elements=140, budget_ms=500, **({} if self.real else {'window': self.window})))
+            was, text = text, self._text(await self.raw('observe', max_elements=140, budget_ms=500, window=self.window))
             if text == was and picture_change(before, now) < 0.0008:
                 dead.append(k)
             before = now
@@ -349,7 +360,7 @@ class Desktop:
         return f'scrolled {direction}'
 
     async def read(self):
-        o = await self.raw('observe', max_elements=1000, budget_ms=1000, **({} if self.real else {'window': self.window}))
+        o = await self.raw('observe', max_elements=1000, budget_ms=1000, window=self.window)
         return '\n'.join(e.get('title') or e.get('value') or '' for e in o['elements'])
 
     async def show(self):

@@ -488,7 +488,8 @@ async def test_burst_in_a_windows_app(tmp_path):
         ops.append(op)
         w = {'window': now['window'], 'pid': 1, 'exe': 'app.exe', 'title': 'App', 'minimized': False, 'frame': [0, 0, 100, 100]}
         if op == 'bg.list': return [w | {'app': 'App'}]
-        return {'app': {'name': 'App'}, 'window': w, 'elements': [{'id': 'e1', 'role': 'AXButton', 'title': 'One'}, {'id': 'e2', 'role': 'AXButton', 'title': 'Two'}]} if op == 'observe' else {'image_base64': None, 'screen_frame': [0, 0, 100, 100]} if op == 'bg.shot' else w
+        seen = {'app': {'name': 'App'}, 'window': w, 'elements': [{'id': 'e1', 'role': 'AXButton', 'title': 'One'}, {'id': 'e2', 'role': 'AXButton', 'title': 'Two'}]}
+        return {'window': w | {'hung': False}, 'seen': seen, 'shot': None} if op == 'bg.look' else w
     d.raw, d.window, d.pid = raw, 5, 1
     await d.look()
     assert d.seen and await d.same_page()
@@ -607,3 +608,69 @@ async def test_compact_while_stopped_then_go_on(tmp_path):
     a.say('continue')                                                # typed while it summarises
     await asyncio.wait_for(a.task, 5)
     assert a.digest == 'SUMMARY' and a.status == 'done'
+
+
+def test_look_is_one_request_and_tells_when_the_app_hangs():
+    from harness.browser import ToolError
+    from harness.desktop import Desktop
+    async def main():
+        d, ops = Desktop(), []
+        w = {'window': 7, 'pid': 5, 'exe': 'app.exe', 'title': 'T', 'minimized': True, 'hung': False}
+        async def raw(op, **args):
+            ops.append(op)
+            if op == 'bg.active': return dict(w)
+            if op == 'bg.ready': w['minimized'] = False; return {}
+            if w['minimized']: return {'window': dict(w)}
+            return {'window': dict(w), 'shot': None, 'seen': {'app': {'name': 'App'}, 'window': {'title': 'T', 'frame': [0, 0, 9, 9]}, 'elements': [{'id': 'e3', 'role': 'AXButton', 'title': 'One'}]}}
+        d.raw, d.window, d.pid = raw, 7, 5
+        s = await d.look()
+        assert ops == ['bg.look', 'bg.active', 'bg.ready', 'bg.look'] and s['text'] == '[3] button "One"' and s['b64'] is None
+        w['hung'] = True; ops.clear(); s = await d.look()
+        assert ops == ['bg.look'] and 'DOES NOT RESPOND' in s['text'] and '[3] button "One"' in s['text']
+        d.never = {'command windows'}; w['exe'] = 'cmd.exe'
+        try: await d.look(); assert False
+        except ToolError: pass
+    asyncio.run(main())
+
+
+async def test_foreground_or_background(tmp_path):
+    from types import SimpleNamespace
+    a, log = live(tmp_path, [('done', {'result': 'ok'})])
+    shown, pressed = [], []
+    async def show(): shown.append(1)
+    async def press(keys): pressed.append(keys); return 'pressed', []
+    a.browser = SimpleNamespace(show=show, is_open=True); a.desktop = SimpleNamespace(real=False, press=press)
+    a.surface = None
+    await a.enter(a.browser); assert not shown                       # in the background nothing comes up
+    a.place(True); assert a.desktop.real
+    a.surface = None; await a.enter(a.browser); await a.enter(a.browser); assert shown == [1]      # once, then it is the user's to move
+    a.rules.never = {'command windows': ''}
+    with pytest.raises(ToolError, match='open_app'): await a.do_press_keys({'keys': ['win+r']})
+    a.rules.never = {}
+    await a.do_press_keys({'keys': ['win+r']}); assert pressed == [['win+r']] and a.surface is a.desktop
+    a.place(False)
+    with pytest.raises(ToolError, match='foreground'): await a.do_press_keys({'keys': ['Win']})
+
+
+async def test_real_input_goes_only_to_the_app_in_front():
+    from harness.desktop import Desktop
+    d, ops = Desktop(), []
+    now = {'there': False, 'ms': 9000, 'front': True, 'window': 7}
+    async def raw(op, **args):
+        ops.append(op)
+        return {'user.idle': {'there': now['there'], 'ms': now['ms'], 'window': now['window'], 'pid': 1}, 'window.front': {'front': now['front']}}.get(op, {'window': args.get('window'), 'pid': 1, 'exe': 'a.exe', 'minimized': False})
+    d.raw, d.real, d.quick, d.window, d.pid, d.delay = raw, True, True, 7, 1, lambda: 0
+    await d.send('mouse.click', x=1, y=1); assert ops == ['user.idle', 'window.front', 'mouse.click']
+    ops.clear(); now['front'] = False
+    with pytest.raises(ToolError, match='front'): await d.send('mouse.click', x=1, y=1)
+    assert 'mouse.click' not in ops
+    now.update(there=True, window=8, ms=100)                         # the user has just gone to another window: the agent stays with its app
+    await d.settle(); assert d.window == 7
+    now['ms'] = 9000                                                 # our own action led there
+    await d.settle(); assert d.window == 8
+
+
+def test_place_of_the_windows():
+    from harness.options import windows
+    assert windows('foreground') and windows('FG') and windows('fore') and not windows('background') and not windows('bg')
+    with pytest.raises(ValueError): windows('g')

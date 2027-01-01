@@ -37,6 +37,15 @@ def frames(text):
     return s
 
 
+def windows(text):
+    """Does it work in front? 'foreground' or 'background', or the start of it."""
+    s = text.strip().lower()
+    kind = next((k for k, short in (('foreground', 'fg'), ('background', 'bg')) if s == short or len(s) > 3 and k.startswith(s)), None)
+    if not kind:
+        raise ValueError(f'"{text}" is not a place for the windows. Use foreground or background')
+    return kind == 'foreground'
+
+
 def parser(prog, about):
     p = argparse.ArgumentParser(prog=prog, description=about)
     m = p.add_mutually_exclusive_group()
@@ -47,6 +56,7 @@ def parser(prog, about):
     p.add_argument('--burst', metavar='N', default=os.environ.get('HARNESS_BURST', '1'), help='live mode: let the model do up to N actions from one look at the screen; it can always do fewer. 1: no bursts (HARNESS_BURST)')
     p.add_argument('--burst-delay', metavar='SECONDS', default=os.environ.get('HARNESS_BURST_DELAY', '0.2'), help='the wait between the actions of a burst, from 0 upwards (HARNESS_BURST_DELAY, normally 0.2)')
     p.add_argument('--frames', metavar='KIND', default=os.environ.get('HARNESS_FRAMES', 'compressed'), help='live mode: compressed (fast) or hd (about 4 times the pixels, slower, fills the context sooner); /frames changes it at any time (HARNESS_FRAMES)')
+    p.add_argument('--windows', metavar='WHERE', default=os.environ.get('HARNESS_WINDOWS', 'background'), help='background: works behind your windows. foreground: works in front, in apps with your mouse and keyboard; /windows changes it at any time (HARNESS_WINDOWS)')
     p.add_argument('--prompt', metavar='FILE', type=Path, help=f'system prompt and rules (HARNESS_PROMPT, now {FILE})')
     g = p.add_argument_group('model server')
     g.add_argument('--api', metavar='URL', default=os.environ.get('HARNESS_API'), help='address of a running server, such as http://127.0.0.1:8080. Nothing is started then (HARNESS_API)')
@@ -67,6 +77,13 @@ def engine(p, a):
     e.thinking, e.delay = not a.no_think, wait
     e.burst, e.burst_delay, e.frames = most, gap, kind
     return e
+
+
+def front(p, a):
+    try:
+        return windows(a.windows)
+    except ValueError as x:
+        p.error(str(x))
 
 
 def rules(p, a):

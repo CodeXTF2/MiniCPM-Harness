@@ -19,7 +19,7 @@ from textual.widget import Widget
 from textual.widgets import Markdown, Static, TextArea
 from .agent import STOP, short
 from .engine import CONTEXT
-from .options import burst, delay, frames
+from .options import burst, delay, frames, windows
 from .voice import QUIET
 
 TITLE = 'MiniCPM Agent'                                              # the desktop helper finds our own window by this title
@@ -41,6 +41,7 @@ HELP = """Type what you want done, in your own words. You can also type while th
 /delay      live mode: seconds between an action and the next look, such as /delay 0.5; /delay auto
 /burst      live mode: up to so many actions from one look, and the seconds between them, such as /burst 3 0.2
 /frames     live mode: /frames hd for detailed pictures, /frames compressed for speed
+/windows    where it works: /windows foreground (in front, with your mouse and keyboard) or /windows background
 /voice      live mode: talk to it, on or off. A small level meter shows that the microphone is on
 /quit       close (or press Ctrl+C twice)
 
@@ -524,7 +525,7 @@ class Tui(App):
         if text.startswith('/'):
             name, _, rest = text[1:].partition(' ')
             command = {'help': self.cmd_help, 'stop': self.cmd_stop, 'new': self.cmd_new, 'resume': self.cmd_resume, 'files': self.cmd_files,
-                       'show': lambda _: self.start_job(self.show_window()), 'compact': self.cmd_compact, 'voice': self.cmd_voice, 'think': self.cmd_think, 'delay': self.cmd_delay, 'burst': self.cmd_burst, 'frames': self.cmd_frames, 'quit': self.cmd_quit}.get(name.lower())
+                       'show': lambda _: self.start_job(self.show_window()), 'compact': self.cmd_compact, 'voice': self.cmd_voice, 'think': self.cmd_think, 'delay': self.cmd_delay, 'burst': self.cmd_burst, 'frames': self.cmd_frames, 'windows': self.cmd_windows, 'quit': self.cmd_quit}.get(name.lower())
             self.add(Line(text, '> ', FG, classes='user'))
             return command(rest.strip()) if command else self.say_line(f'There is no command /{name}. /help shows all commands.', YELLOW)
         if not text:
@@ -654,6 +655,17 @@ class Tui(App):
             except ValueError as e:
                 return self.say_line(str(e), YELLOW)
         self.say_line('Frames: hd. The model sees more detail, but each step takes longer.' if engine.frames == 'hd' else 'Frames: compressed. Fast, but small things in pictures are hard to see.')
+
+    def cmd_windows(self, where):
+        try:
+            front = windows(where) if where else not self.agent.front
+        except ValueError as e:
+            return self.say_line(str(e), YELLOW)
+        self.agent.place(front)
+        self.say_line('Windows: foreground. It works in front, and in apps with your mouse and keyboard. It waits while you use another window. Esc stops it.' if front
+                      else 'Windows: background. It works behind your windows; your mouse and keyboard stay yours.')
+        if front and self.agent.busy and self.agent.surface is self.agent.browser:
+            self.start_job(self.show_window())
 
     def cmd_voice(self, which):
         if not getattr(self.agent.engine, 'live', False):

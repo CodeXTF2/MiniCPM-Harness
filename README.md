@@ -25,6 +25,7 @@ Then build the model server, using the official llama.cpp-omni or [my optimized 
 .\agent.ps1 --delay 0.5  # fixed wait after every action, from 0 seconds upwards
 .\agent.ps1 --burst 3    # up to 3 actions from one look, 0.2 s apart (--burst-delay)
 .\agent.ps1 --frames hd  # detailed pictures, slower
+.\agent.ps1 --windows foreground   # work in front instead of behind your windows
 .venv\Scripts\python.exe -m harness.cli "request"   # single request, no TUI
 ```
 
@@ -35,6 +36,14 @@ With `--burst N` (or `HARNESS_BURST`) the model may send up to N actions at once
 Live mode sends `compressed` pictures by default, about 530 x 370 pixels. `--frames hd` (or `HARNESS_FRAMES`, or `/frames hd` while it runs) sends about 4 times the pixels, for games, drawings and apps where the text of the page is not enough. The text of a page is sent as text either way. A model server on another machine must be up to date and started with `agent-serve.py`; others ignore it, and may miss what you say during a task.
 
 Type a request, or a correction while it works. Esc stops, `continue` resumes, `/help` lists the commands. It can also look into and work in windows you already have open, for example "what does my Firefox window say?".
+
+### Foreground or background
+
+`background` is the default: windows stay behind yours, and your mouse and keyboard are not touched. `/windows foreground` (or `--windows foreground`, or `HARNESS_WINDOWS`) lets it work in front. `/windows` alone switches between the two.
+
+In the foreground, apps come to the front and are used with your real mouse and keyboard, which also works for apps that ignore background input. It waits while you use another window and goes on when you stop for 2.5 seconds. The browser window comes to the front but does not need your mouse. Esc stops it.
+
+The Windows key works only in the foreground, and only if `command windows` is not under `never` in `prompt.md`, because it can start any command.
 
 ### Voice
 

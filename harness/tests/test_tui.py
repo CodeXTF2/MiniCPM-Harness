@@ -340,3 +340,13 @@ async def test_whole_run(tmp_path, size):
         text = screen(app)
         assert app.state == 'Done' and 'I saved this in museum.md' in text and 'All 3 steps done' in text and 'context' in text
         assert any(isinstance(w, Action) and w.ok is False for w in app.items) and not any(isinstance(w, Line) and w.text == '' for w in app.items)
+
+
+async def test_windows_command(tmp_path):
+    agent = Waiting(tmp_path)
+    async with window(agent) as (app, pilot):
+        await send(app, pilot, '/windows'); assert agent.front and agent.desktop.real
+        await send(app, pilot, '/windows'); assert not agent.front and not agent.desktop.real
+        await send(app, pilot, '/windows foreground'); assert agent.front
+        await send(app, pilot, '/windows upside'); assert agent.front
+        await send(app, pilot, '/windows bg'); assert not agent.front and not agent.heard

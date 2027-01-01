@@ -129,6 +129,9 @@ class Nothing:
     def take_events(self): return []
 
 
+WIN_KEY = re.compile(r'^\s*(win|windows|super|meta)\s*(\+|$)', re.I)
+
+
 class Agent:
     def __init__(self, engine, emit=lambda kind, **d: None, browser=None, desktop=None, root=None, rules=None, start=None):
         """start: the surface a task begins on, normally none (for tests)."""
@@ -144,6 +147,7 @@ class Agent:
         self.question = self.ear = self.ear_for = None               # the open question; who listens while no task runs, and for which question
         self.rules = rules or Rules()
         self.browser.never = self.desktop.never = self.rules.never
+        self.front = False                                           # works in the foreground: with the real mouse in apps, and the browser window comes up (/windows)
         self.nothing = start or Nothing(self.windows)
         self.numbers, self.open = {}, {}                             # window -> its number, for good; number -> window, as last listed
         self.failed, self.rows = False, []                           # failed: no session could be opened between tasks; rows: the open windows, for the model
@@ -155,7 +159,7 @@ class Agent:
         self.plan, self.notes, self.extra = [], [], []               # plan: {'text','done','result'}; extra: later messages from the user
         self.history, self.digest = [], ''                           # history: {'name','args','result','step'} or {'user': text}
         self.step, self.started, self.active = 0, time.time(), 0.0
-        self.surface, self.desktop.real = self.nothing, False
+        self.surface, self.desktop.real = self.nothing, self.front
         self.hints, self.dead, self.states = [], {}, {}
         self.stale = self.rethinks = self.since_step = 0
         self.show_picture, self.last_url, self.private, self.status, self.presses = True, None, False, 'idle', 0
@@ -811,6 +815,16 @@ Say what the problem is, a clearly different approach (another control, another 
                 self.emit('compacted', text='The earlier steps could not be summarised. Nothing was lost; try /compact again.')
 
     # Each do_* returns a short result for the history, or raises ToolError.
+    def place(self, front):
+        """Foreground or background, from the next action on."""
+        self.front = self.desktop.real = front
+
+    async def enter(self, surface, new=False):
+        """Goes on in the browser or in an app. In the foreground the browser comes up once; apps come up with every action."""
+        if self.front and surface is self.browser and (new or self.surface is not surface):
+            await surface.show()
+        self.surface = surface
+
     def web(self):
         """For what needs the browser: it does not open by the way, only when the model decides that (open_url, open_app "Chrome")."""
         if not self.browser.is_open:
@@ -823,7 +837,7 @@ Say what the problem is, a clearly different approach (another control, another 
 
     async def do_open_url(self, a):
         r = await self.browser.open_url(str(a['url']), bool(a.get('incognito')))
-        self.surface = self.browser
+        await self.enter(self.browser, new=bool(a.get('incognito')))
         return r
 
     async def allow(self, label, words):
@@ -877,9 +891,16 @@ Say what the problem is, a clearly different approach (another control, another 
 
     async def do_press_keys(self, a):
         keys = a['keys'] if isinstance(a['keys'], list) else re.split(r'[\s,]+', str(a['keys']).strip())
-        text, dead = await self.surface.press([str(k) for k in keys][:10])
+        keys = [str(k) for k in keys][:10]
+        if any(WIN_KEY.search(k) for k in keys):                     # goes to Windows itself, not to an app
+            if 'command windows' in self.rules.never:
+                raise ToolError('the Windows key can start any command, and your rules do not allow that. To start an app call open_app with its name, also a name like calc.exe')
+            if not self.front:
+                raise ToolError('the Windows key works only in the foreground, which the user can turn on with /windows foreground. To start an app call open_app with its name')
+            self.surface = self.desktop
+        text, dead = await self.surface.press(keys)
         # The model loses count in games, so the count is part of the result.
-        self.presses += len(keys[:10]) - len(dead)
+        self.presses += len(keys) - len(dead)
         return text + (f'. No effect from: {", ".join(dead)}' if dead else '') + f'. Key presses {"" if self.live else "with an effect "}so far: {self.presses}'
 
     async def do_choose_option(self, a):
@@ -942,7 +963,7 @@ Say what the problem is, a clearly different approach (another control, another 
     async def do_open_app(self, a):
         if re.fullmatch(r'\s*((google )?chrome|(the |your |web )*browser)\s*', str(a['name']), re.I):      # the agent's own, never the user's
             await self.browser.start()
-            self.surface = self.browser
+            await self.enter(self.browser)
             return 'opened your browser'
         await self.private_app(str(a['name']))
         r = await self.desktop.open_app(str(a['name']))
@@ -984,7 +1005,9 @@ Say what the problem is, a clearly different approach (another control, another 
         return 'the real mouse and keyboard are now used'
 
     async def do_use_browser(self, a):
-        self.web()
+        if not self.browser.is_open:
+            self.web()                                               # says what to do instead
+        await self.enter(self.browser)
         return 'the browser is shown'
 
     async def do_heard(self, a):

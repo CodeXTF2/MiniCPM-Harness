@@ -20,6 +20,7 @@ static class NativeBg
     [StructLayout(LayoutKind.Sequential)] public struct GUI { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public Native.RECT r; }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr res);
+    [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr h, POINT p, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
@@ -77,7 +78,7 @@ static partial class Program
         /** Reacts at once when a window appears or comes to the front. */
         public static void Watch()
         {
-            AppDomain.CurrentDomain.ProcessExit += (s, e) => { if (calmed != IntPtr.Zero) Calm(calmed, false); };
+            AppDomain.CurrentDomain.ProcessExit += (s, e) => { if (calmed != IntPtr.Zero) Calm(calmed, false); if (pinned != IntPtr.Zero) Pin(pinned, false); };
             var ready = new ManualResetEvent(false);
             var t = new Thread(() =>
             {
@@ -132,6 +133,7 @@ static partial class Program
                     if (!ours) { var owner = Native.GetWindow(h, 4); lock (parked) ours = parked.Contains(owner) || Acting() && !UserWants(h) && parked.Any(k => Pid(k) == Pid(h)) && Title(h) != ""; }
                     if (ours && Light(h)) return;
                     if (launching != null && ours) Park(h);
+                    if (starting == h && !Cloaked(h)) { starting = IntPtr.Zero; GiveBack(h); }
                     else if (ours) { var own = NativeBg.GetAncestor(h, 3); if (own != h && !UserWants(own) && Native.GetForegroundWindow() != own) Put(h, Above(own), 0x4000); }   // a message box of the app: stays where the app is
                     return;
                 }
@@ -150,9 +152,15 @@ static partial class Program
                     if (other && Native.IsWindowVisible(h) && !c.Contains("Tray") && !c.StartsWith("Xaml") && !c.Contains("Multitasking") && !c.StartsWith("Windows.UI.Core")) Interlocked.Exchange(ref wantAt, -60000);   // the user has arrived somewhere else
                     return;
                 }
-                if (userFront != IntPtr.Zero && Native.IsWindowVisible(userFront) && userFront != h) { ThreadPool.QueueUserWorkItem(x => { try { Regain(h); } catch (Exception e) { Log("regain: " + e.Message); } }); Activate(userFront); }
+                if (launching != null && Cloaked(h)) { starting = h; return; }          // the front goes back as soon as it is shown, see below
+                if (userFront != IntPtr.Zero && Native.IsWindowVisible(userFront) && userFront != h) GiveBack(h);
             }
             catch (Exception e) { Log("window event: " + e.Message); }
+        }
+        static void GiveBack(IntPtr from)
+        {
+            if (userFront == IntPtr.Zero || !Native.IsWindowVisible(userFront) || userFront == from) return;
+            ThreadPool.QueueUserWorkItem(x => { try { Regain(from); } catch (Exception e) { Log("regain: " + e.Message); } }); Activate(userFront);
         }
         // One attempt can fail while the app is still busy activating itself.
         static void Regain(IntPtr from)
@@ -223,6 +231,7 @@ static partial class Program
                 more.WaitOne();
                 while (true)
                 {
+                    for (int i = 0; i < 300 && starting != IntPtr.Zero; i++) Thread.Sleep(5);      // the keys wait until the app has appeared
                     Native.KBDLL k; lock (held) { if (held.Count == 0) break; k = held.Dequeue(); }
                     try { for (int i = 0; i < 60 && Native.GetForegroundWindow() != userFront; i++) { if (i % 6 == 0) Activate(userFront); Thread.Sleep(5); } } catch (Exception e) { Log("deliver: " + e.Message); }
                     uint fl = ((k.flags & 1) != 0 ? 1u : 0) | ((k.flags & 0x80) != 0 ? 2u : 0);
@@ -238,8 +247,11 @@ static partial class Program
         {
             lock (parked) { parked.Add(h); AddPids(h); }
             // Never wait for the app here: it may be busy starting, and this runs on the thread that must react at once.
-            if (!Native.IsIconic(h)) NativeBg.ShowWindowAsync(h, 7); // SW_SHOWMINNOACTIVE
+            if (!Native.IsIconic(h) && !Cloaked(h)) NativeBg.ShowWindowAsync(h, 7); // SW_SHOWMINNOACTIVE
         }
+        /** Windows has the window but does not show it yet. Apps from the Store are like that until they have had the front once: without it they never appear. */
+        static bool Cloaked(IntPtr h) { int c; Native.DwmGetInt(h, 14, out c, 4); return c != 0; }
+        static IntPtr starting;                        // such a window that has the front now
         /** Windows shows nothing of a minimised app, not even to us. While working in it, it is an ordinary window behind all others. */
         public static object Ready(Req r)
         {
@@ -286,7 +298,8 @@ static partial class Program
             if (guard == null) return;
             guardEnds.Set(); guard.Join(); guard = null; guardEnds.Reset();
         }
-        static void Pin(IntPtr user, bool on) { NativeBg.SetWindowPos(user, new IntPtr(on ? -1 : -2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x4000); }
+        static IntPtr pinned;
+        static void Pin(IntPtr user, bool on) { pinned = on ? user : IntPtr.Zero; NativeBg.SetWindowPos(user, new IntPtr(on ? -1 : -2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x4000); }
         static bool Pinnable(IntPtr user) { return user != IntPtr.Zero && Native.IsWindowVisible(user) && (Native.GetWindowLong(user, -20) & 8) == 0 && !pids.Contains(Pid(user)); }
 
         /** Runs an action and gives the front back to the user if the app grabbed it. The watch for that goes on after the action, while the agent already looks at the result. */
@@ -387,13 +400,37 @@ static partial class Program
                     if (Pid(Native.GetForegroundWindow()) == Pid(h) && !UserWants(h)) { Back(h); Activate(user); }
                 }
                 Park(h);
-                } finally { launching = null; }
+                } finally { launching = null; var late = starting; starting = IntPtr.Zero; if (late != IntPtr.Zero) GiveBack(late); }
             }
             else if (Native.IsIconic(h)) { Native.ShowWindow(h, 4); Back(h); for (int i = 0; i < 60; i++) { Thread.Sleep(5); Keep(user, h); } }
             return Info(h);
         }
 
-        public static object Shot(Req r)
+        /** Everything the agent sees of an app: which window, its controls and its picture, all of one moment. A minimised window has nothing to see yet. */
+        public static object Look(Req r)
+        {
+            var w = (Dictionary<string, object>)Active(r); if ((bool)w["minimized"]) return D("window", w);
+            r.A["window"] = w["window"]; var h = Win(r); w["hung"] = NativeBg.IsHungAppWindow(h);
+            var picture = Start(r); var seen = Ui.Observe(r); object shot = null;
+            try { shot = picture(); } catch (CuaError) { w["hung"] = NativeBg.IsHungAppWindow(h); }      // not every window can be pictured
+            return D("window", w, "seen", seen, "shot", shot);
+        }
+        public static object Shot(Req r) { return Start(r)(); }
+        /** Takes the picture on a thread of its own: an app draws it itself, and one that hangs would never come back. */
+        static Func<object> Start(Req r)
+        {
+            object shot = null; Exception wrong = null;
+            if (NativeBg.IsHungAppWindow(Win(r))) return () => { throw new CuaError("not_responding", "the app does not respond at the moment"); };
+            var t = new Thread(() => { try { shot = Picture(r); } catch (Exception e) { wrong = e; } }) { IsBackground = true, Name = "picture" }; t.Start();
+            return () =>
+            {
+                if (!t.Join(2000)) throw new CuaError("not_responding", "the app does not respond at the moment");
+                if (wrong != null) throw wrong;
+                return shot;
+            };
+        }
+
+        static object Picture(Req r)
         {
             var h = Win(r);
             if (Native.IsIconic(h)) Ready(r);
@@ -613,7 +650,8 @@ static partial class Program
             var g = new NativeBg.GUI { size = Marshal.SizeOf(typeof(NativeBg.GUI)) }; IntPtr k;
             if (keyTarget.TryGetValue(h, out k) && NativeBg.IsWindow(k) && ThreadOf(k) != ThreadOf(h)) return k;   // content in another process
             if (NativeBg.GetGUIThreadInfo(ThreadOf(h), ref g) && g.focus != IntPtr.Zero && NativeBg.GetAncestor(g.focus, 3) == NativeBg.GetAncestor(h, 3)) return g.focus;   // also for a menu of the app
-            return k != IntPtr.Zero && NativeBg.IsWindow(k) ? k : h;
+            if (k != IntPtr.Zero && NativeBg.IsWindow(k)) return k;
+            k = NativeBg.FindWindowEx(h, IntPtr.Zero, "Windows.UI.Core.CoreWindow", null); return k != IntPtr.Zero ? k : h;      // the app inside a frame window
         }
         // Modifier keys are set in the input state shared with the app's thread, so nothing is pressed on the real keyboard.
         static void Send(IntPtr top, List<ushort> codes)

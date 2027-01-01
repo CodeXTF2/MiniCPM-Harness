@@ -61,6 +61,9 @@ static class Native
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("ntdll.dll")] public static extern int NtQueryInformationProcess(IntPtr p, int kind, [Out] IntPtr[] info, int size, IntPtr len);
+        [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr p, int flags, StringBuilder path, ref int size);
     [DllImport("user32.dll")] public static extern IntPtr SetWindowsHookEx(int id, HookProc p, IntPtr mod, uint tid);
     [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern int GetMessage(out MSG m, IntPtr h, uint a, uint b);
@@ -90,6 +93,7 @@ static partial class Program
     static readonly Stopwatch Clock = Stopwatch.StartNew();
     static bool envDry;
     static Native.HookProc hookRef, mouseRef;  // keep the delegates alive
+    static long dueAt = long.MaxValue;         // when the request being worked on must be over
     static long userAt = -60000;     // last key or mouse action by the user, not by this process
     static long wantAt = -60000; static IntPtr wantWindow; static bool wantKey, altTab;   // last thing the user did that can bring a window to the front
 
@@ -124,7 +128,10 @@ static partial class Program
         if (Environment.GetEnvironmentVariable("CUA_OWN_TITLE") != null) Bg.Watch();
         Emit(D("ready", true, "version", "1"));
         string line;
-        while ((line = input.ReadLine()) != null) if (line.Trim() != "") Handle(line);
+        // An app that hangs can hold a request for ever. Then this process ends, orderly, and the harness starts a new one.
+        var limit = new Thread(() => { while (true) { Thread.Sleep(200); if (Clock.ElapsedMilliseconds > Interlocked.Read(ref dueAt)) { Log("a request took too long, ending"); Environment.Exit(3); } } }) { IsBackground = true, Name = "limit" };
+        limit.Start();
+        while ((line = input.ReadLine()) != null) if (line.Trim() != "") { Handle(line); Interlocked.Exchange(ref dueAt, long.MaxValue); }
         Bg.EndGuard();
         return 0;
     }
@@ -191,13 +198,20 @@ static partial class Program
             if (o == null) throw new CuaError("bad_args", "invalid JSON line");
             o.TryGetValue("id", out id);
             var r = new Req { A = o };
-            r.Op = r.ReqStr("op");
+            r.Op = r.ReqStr("op"); if (r.Num("limit", 0) > 0) Interlocked.Exchange(ref dueAt, Clock.ElapsedMilliseconds + (long)(1000 * r.Num("limit", 0)));
             object dry; r.Dry = envDry || (o.TryGetValue("dry", out dry) && dry is bool && (bool)dry);
             var result = Dispatch(r);
             Emit(D("id", id, "ok", true, "result", result, "ms", ms()));
         }
         catch (CuaError e) { Emit(D("id", id, "ok", false, "error", e.Message, "ms", ms())); }
         catch (Exception e) { Emit(D("id", id, "ok", false, "error", "internal: " + e.GetType().Name + " " + e.Message, "ms", ms())); }
+    }
+
+    /** Is the user in this window now, or in a menu or message box of it? */
+    static bool InFront(IntPtr h)
+    {
+        var now = Native.GetForegroundWindow();
+        return now == h || now != IntPtr.Zero && Pid(now) == Pid(h) && NativeBg.GetAncestor(now, 3) == NativeBg.GetAncestor(h, 3);
     }
 
     static object Dispatch(Req r)
@@ -222,16 +236,17 @@ static partial class Program
             case "bg.ready": return Bg.Ready(r);
             case "bg.active": return Bg.Active(r);
             case "bg.shot": return Bg.Shot(r);
+            case "bg.look": return Bg.Look(r);
             case "user.idle":
                 var front = Own.Target();
-                return D("ms", Clock.ElapsedMilliseconds - Interlocked.Read(ref userAt), "hands_ms", Own.HandsMs(), "pid", HostPid(Pid(front)), "window", front.ToInt64(), "title", Title(front), "diverted", Bg.Diverted);
+                return D("ms", Clock.ElapsedMilliseconds - Interlocked.Read(ref userAt), "hands_ms", Own.HandsMs(), "pid", HostPid(Pid(front)), "window", front.ToInt64(), "title", Title(front), "diverted", Bg.Diverted, "there", r.Has("window") && InFront(new IntPtr((long)r.ReqNum("window"))));
             case "window.front":
                 var want = new IntPtr((long)r.ReqNum("window"));
                 if (!Native.IsWindowVisible(want)) throw new CuaError("window_gone", "the window was closed");
-                for (int i = 0; i < 20 && Native.GetForegroundWindow() != want; i++) { if (i % 5 == 0) Activate(want); Pause(50); }
-                return D("front", Native.GetForegroundWindow() == want);
+                for (int i = 0; i < 20 && !InFront(want); i++) { if (i % 5 == 0) Activate(want); Pause(50); }
+                return D("front", InFront(want));
         }
-        if (r.Op != "observe" && r.Op != "screenshot" && r.Op != "bg.shot" && r.Op != "bg.active" && r.Op != "bg.list") Bg.EndGuard();   // looking goes on beside it
+        if (r.Op != "observe" && r.Op != "screenshot" && r.Op != "bg.shot" && r.Op != "bg.look" && r.Op != "bg.active" && r.Op != "bg.list") Bg.EndGuard();   // looking goes on beside it
         if (!r.Dry)
         {
             CheckHalt();
@@ -245,8 +260,9 @@ static partial class Program
             case "bg.keys": return Bg.Keys(r);
             case "bg.scroll": return Bg.Scroll(r);
             case "bg.drag": return Bg.Drag(r);
-            case "test.user":     // tests only: stands for a mouse movement, for the user asking for a window, or for keys (ms down, ms up, how long)
+            case "test.user":     // tests only: stands for a mouse movement, for the user asking for a window, for keys (ms down, ms up, how long), or for an app that hangs
                 if (Environment.GetEnvironmentVariable("CUA_TEST") != "1") throw new CuaError("bad_args", "unknown op");
+                if (r.Num("hang", 0) > 0) Thread.Sleep((int)r.Num("hang", 0));
                 if (r.Num("down", 0) > 0)
                 {
                     int down = (int)r.Num("down", 0), rest = (int)r.Num("up", 0); long until = Clock.ElapsedMilliseconds + (long)r.Num("ms", 0);
@@ -284,7 +300,11 @@ static partial class Program
     }
     public static int[] Arr(Rectangle f) { return new[] { f.X, f.Y, f.Width, f.Height }; }
     public static int Pid(IntPtr h) { uint p; Native.GetWindowThreadProcessId(h, out p); return (int)p; }
-    public static string ExePath(int pid) { try { using (var p = Process.GetProcessById(pid)) return p.MainModule.FileName; } catch { return ""; } }
+    public static string ExePath(int pid)
+    {
+        var p = Native.OpenProcess(0x1000, false, pid); if (p == IntPtr.Zero) return "";     // PROCESS_QUERY_LIMITED_INFORMATION: also allowed for administrator programs
+        try { var s = new StringBuilder(1024); int n = s.Capacity; return Native.QueryFullProcessImageName(p, 0, s, ref n) ? s.ToString() : ""; } finally { Native.CloseHandle(p); }
+    }
     public static int ParentPid(int pid)
     {
         try
@@ -410,11 +430,24 @@ static partial class Program
 
         static CacheRequest MakeCache()
         {
-            var c = new CacheRequest { TreeScope = TreeScope.Element | TreeScope.Children, TreeFilter = Automation.ControlViewCondition, AutomationElementMode = AutomationElementMode.Full };
+            var c = new CacheRequest { TreeScope = TreeScope.Element, TreeFilter = Automation.ControlViewCondition, AutomationElementMode = AutomationElementMode.Full };
             foreach (var p in new[] { AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty,
                 AutomationElement.IsOffscreenProperty, AutomationElement.IsPasswordProperty, AutomationElement.HelpTextProperty,
                 AutomationElement.AutomationIdProperty, AutomationElement.IsEnabledProperty, ValuePattern.ValueProperty, AutomationElement.RuntimeIdProperty }) c.Add(p);
             return c;
+        }
+
+        /** The controls inside a control, one after another. Asking for all at once is less work, but some apps name the same one as its own neighbour,
+            and then the app itself would go round in circles for ever. */
+        static IEnumerable<AutomationElement> Inside(AutomationElement e)
+        {
+            var met = new HashSet<string>();
+            for (var k = TreeWalker.ControlViewWalker.GetFirstChild(e, Cache); k != null; k = TreeWalker.ControlViewWalker.GetNextSibling(k, Cache))
+            {
+                var id = k.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty, true) as int[];
+                if (id != null && id.Length > 0 && !met.Add(string.Join(".", id))) yield break;
+                yield return k;
+            }
         }
 
         // Roles keep the macOS names because the target matcher in resolve.ts keys on them.
@@ -486,22 +519,29 @@ static partial class Program
             {
                 try
                 {
-                    var q = new Queue<KeyValuePair<AutomationElement, int>>();
-                    q.Enqueue(new KeyValuePair<AutomationElement, int>(AutomationElement.FromHandle(hwnd), 0));
-                    foreach (var w in webViews) q.Enqueue(new KeyValuePair<AutomationElement, int>(AutomationElement.FromHandle(w), 0));
-                    while (q.Count > 0)
+                    // A part that is replaced while it is read leaves a hole. That is no moment the user could have seen, so it is read again.
+                    bool again = true;
+                    for (int tries = 1; again; tries++)
                     {
-                        if (sw.ElapsedMilliseconds > budget || visited > 4000) { truncated = true; break; }
-                        var item = q.Dequeue();
-                        AutomationElement node;
-                        try { node = item.Key.GetUpdatedCache(Cache); } catch (Exception) { continue; }
-                        visited++;
-                        foreach (AutomationElement k in node.CachedChildren)
+                        again = false; visited = 0; lock (Map) { actionable.Clear(); other.Clear(); }
+                        var q = new Queue<KeyValuePair<AutomationElement, int>>();
+                        q.Enqueue(new KeyValuePair<AutomationElement, int>(AutomationElement.FromHandle(hwnd), 0));
+                        foreach (var w in webViews) q.Enqueue(new KeyValuePair<AutomationElement, int>(AutomationElement.FromHandle(w), 0));
+                        while (q.Count > 0 && !again)
                         {
-                            Dictionary<string, object> o = null; bool off = false;
-                            try { o = Describe(k, "", frame); off = k.Cached.IsOffscreen; } catch (Exception) { continue; }
-                            if (o != null) lock (Map) (Actionable((string)o["role"]) ? actionable : other).Add(new KeyValuePair<Dictionary<string, object>, AutomationElement>(o, k));
-                            if (!off && item.Value + 1 < maxDepth) q.Enqueue(new KeyValuePair<AutomationElement, int>(k, item.Value + 1));
+                            if (sw.ElapsedMilliseconds > budget || visited > 4000) { truncated = true; break; }
+                            var item = q.Dequeue();
+                            visited++; var kids = Inside(item.Key).GetEnumerator();
+                            while (true)
+                            {
+                                AutomationElement k;
+                                try { if (!kids.MoveNext()) break; k = kids.Current; } catch (ElementNotAvailableException) { if (tries < 3 && sw.ElapsedMilliseconds < budget / 2) again = true; else truncated = true; break; } catch (Exception) { break; }
+                                if (sw.ElapsedMilliseconds > budget) { truncated = true; break; }
+                                Dictionary<string, object> o = null; bool off = false;
+                                try { o = Describe(k, "", frame); off = k.Cached.IsOffscreen; } catch (Exception) { continue; }
+                                if (o != null) lock (Map) (Actionable((string)o["role"]) ? actionable : other).Add(new KeyValuePair<Dictionary<string, object>, AutomationElement>(o, k));
+                                if (!off && item.Value + 1 < maxDepth) q.Enqueue(new KeyValuePair<AutomationElement, int>(k, item.Value + 1));
+                            }
                         }
                     }
                 }
@@ -882,6 +922,24 @@ static partial class Program
         }
         public static object Mouse(Req r)
         {
+            if (r.Op == "mouse.drag" && r.Has("points"))
+            {
+                var ps = ((System.Collections.IEnumerable)r.A["points"]).Cast<System.Collections.IEnumerable>().Select(p => p.Cast<object>().Select(Convert.ToDouble).ToArray()).ToList();
+                if (ps.Count < 2) throw new CuaError("bad_args", "a drag needs two points"); if (r.Dry) return r.DryResult(D("points", ps.Count));
+                CheckHalt(); MoveTo(ps[0][0], ps[0][1]); Pause(15); MouseEv(2, 0);
+                try
+                {
+                    Pause(40);
+                    for (int k = 1; k < ps.Count; k++)
+                    {
+                        double dx = ps[k][0] - ps[k - 1][0], dy = ps[k][1] - ps[k - 1][1]; int n = Math.Max(2, Math.Min(16, (int)(Math.Sqrt(dx * dx + dy * dy) / 12)));
+                        for (int i = 1; i <= n; i++) { MoveTo(ps[k - 1][0] + dx * i / n, ps[k - 1][1] + dy * i / n); Pause(8); }
+                    }
+                    Pause(40);
+                }
+                finally { MouseEv(4, 0); } // never leave the button held, also when Esc interrupts
+                return D("points", ps.Count);
+            }
             double x = 0, y = 0; bool at = r.Has("x") && r.Has("y");
             if (r.Op != "mouse.scroll" || at) { x = r.ReqNum("x"); y = r.ReqNum("y"); }
             switch (r.Op)
@@ -961,6 +1019,7 @@ static partial class Program
         }
         static App Resolve(string q)
         {
+            if (q.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) q = Path.GetFileNameWithoutExtension(q);
             string al; if (Alias.TryGetValue(q, out al)) q = al;
             var c = Catalog().Where(a => !Noise(a)).ToList();
             return c.FirstOrDefault(a => a.Name.Equals(q, StringComparison.OrdinalIgnoreCase))
